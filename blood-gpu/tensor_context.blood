@@ -1,0 +1,209 @@
+namespace kernels
+
+// Two warps cover four consecutive positions and a pair of query
+// heads sharing their KV head. Each warp scans alternate 16-key panels.
+// Keep both softmax sums and the split-K order of the single-head path.
+pub fn flash_prompt(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp, Tile } {
+    let count: u32 = uint_of(v[7])
+    let origin: u32 = t.group*4&p.m
+    if origin>=count {
+        return
+    }
+    let head: u32 = group_id(t.group*4,p.m)*2
+    let ratio: u32 = p.d/p.e
+    let width: u32 = pick(t.kind==45,128,256)
+    let kd: u32 = p.e*width
+    let kv: u32 = head/ratio*width
+    let row: u32 = t.lane/4
+    let col: u32 = t.lane%4
+    let query: u32 = uint_min(count-1,origin+row/2)*p.n+p.a+(head+row%2)*width/2
+    let begin: u32 = uint_of(v[0])+origin
+    let finalpos: u32 = begin+uint_min(4,count-origin)-1
+    let pos: u32 = begin+col
+    let tile: u32 = finalpos/64+1
+    let base: u32 = 0
+    let work: u32 = 1
+    let parts: u32 = 1
+    if tile>1 {
+        let length: u32 = uint_of(v[6])
+        let at: u32 = uint_of(v[2])+origin
+        let gqa: u32 = pick(ratio<=2,2,pick(ratio<=4,4,8))
+        let batch: u32 = 32/gqa
+        let columns: u32 = (length+batch-1)/batch
+        let heads: u32 = (ratio+gqa-1)/gqa
+        let queries: u32 = p.e*heads*columns
+        let keys: u32 = (begin-at+length+255)/256*4
+        let capacity: u32 = p.k*pick(width==128,2,1)
+        let waves: u32 = (queries+capacity-1)/capacity
+        base = ((head/ratio*heads+head%ratio/gqa)*columns+at/batch)*keys
+        work = queries*keys
+        parts = uint_min(capacity,work)
+        if queries*4>=waves*capacity*3 {
+            parts = queries
+        }
+        if 100*(parts%queries)/parts<=5 {
+            parts = parts/queries*queries
+        }
+    }
+    let peak: [f32;8] = [0.0;8]
+    let norm: [f32;8] = [0.0;8]
+    let acc: [f32;32] = [0.0;32]
+    for q in 0..8u32 {
+        peak[q] = -3.4028234e38
+    }
+    while tile>0 {
+        let last: u32 = tile
+        tile -= 1
+        if work!=parts {
+            let part: u32 = ((base+last)*parts-1)/work
+            tile = uint_max(base,part*work/parts)-base
+        }
+        let previous: [f32;2] = [-1.0e25,-1.0e25]
+        let running: [f32;2] = [0.0;2]
+        let values: [u32;32] = [0;32]
+        let it: u32 = tile
+        while it<last {
+            let start: u32 = it*64+t.warp*16
+            let scores: [f32;8] = [0.0;8]
+            let high: [f32;2] = [-1.0e25,-1.0e25]
+            for stripe in 0..2u32 {
+                let key: u32 = start+stripe*32+row
+                let a: f32 = 0.0
+                let b: f32 = 0.0
+                let c: f32 = 0.0
+                let d: f32 = 0.0
+                for j in 0..32u32 {
+                    if j*8<width {
+                        let i: u32 = j*4+col
+                        let addr: u32 = p.b+kv/2+key/2*2*kd+(key%2)*kd/2+i
+                        let x: u32 = 0
+                        let y: u32 = 0
+                        if key<=finalpos {
+                            x = word(v[addr])
+                        }
+                        if key+8<=finalpos {
+                            y = word(v[addr+8*kd])
+                        }
+                        let dot: Quad = Tile.float_mma(x,y,word(v[query+i]),a,b,c,d)
+                        a = dot.x
+                        b = dot.y
+                        c = dot.z
+                        d = dot.w
+                    }
+                }
+                scores[stripe*4] = choose_real(key<=pos,a,-3.4028234e38)
+                scores[stripe*4+1] = choose_real(key<=pos,b,-3.4028234e38)
+                scores[stripe*4+2] = choose_real(key+8<=pos,c,-3.4028234e38)
+                scores[stripe*4+3] = choose_real(key+8<=pos,d,-3.4028234e38)
+                for k in 0..2u32 {
+                    high[k] = largest(high[k],scores[stripe*4+k]+2.0793)
+                    high[k] = largest(high[k],scores[stripe*4+2+k]+2.0793)
+                }
+            }
+            let scale: [f32;2] = [0.0;2]
+            for k in 0..2u32 {
+                let m: f32 = high[k]
+                for bit in 0..3u32 {
+                    m = largest(m,Tile.shuffle(m,4<<bit))
+                }
+                m = largest(m,previous[k])
+                let gain: f32 = choose_real(previous[k]-m>=-20.0,std.f32.exp(previous[k]-m),0.0)
+                scale[k] = Tile.round_half(gain)
+                let ds: f32 = 0.0
+                for stripe in 0..4u32 {
+                    let prob: f32 = std.f32.exp(scores[stripe*2+k]-m)
+                    scores[stripe*2+k] = prob
+                    ds += prob
+                    ds += Tile.shuffle(prob,4)
+                }
+                running[k] = Warp.madd(gain,running[k],ds)
+                previous[k] = m
+            }
+            let prob: [u32;4] = [0;4]
+            for z in 0..4u32 {
+                let both: f32 = bits(Tile.pair(scores[z*2],scores[z*2+1]))
+                let from: u32 = 8*col+row/2
+                let lo: u32 = word(Tile.lane(both,from))>>(row%2*16)
+                let hi: u32 = word(Tile.lane(both,from+4))>>(row%2*16)
+                prob[z] = (lo&65535)|(hi<<16)
+            }
+            for j in 0..16u32 {
+                if j*16<width {
+                    let a: u32 = values[2*j]
+                    let b: u32 = values[2*j+1]
+                    a = Tile.pair(Warp.half(a)*scale[0],Warp.half(a>>16)*scale[1])
+                    b = Tile.pair(Warp.half(b)*scale[0],Warp.half(b>>16)*scale[1])
+                    for z in 0..4u32 {
+                        let token: u32 = start+z/2*32+z%2*8+2*col
+                        let addr: u32 = p.b+kv+(token+1)*kd+16*j+row
+                        let x: u32 = 0
+                        let y: u32 = 0
+                        if token<=finalpos {
+                            let mask: u32 = pick(token+1<=finalpos,4294967295,65535)
+                            x = word(v[addr])&mask
+                            y = word(v[addr+8])&mask
+                        }
+                        let dot: Words = Tile.half_mma(x,y,prob[z],a,b)
+                        a = dot.x
+                        b = dot.y
+                    }
+                    values[2*j] = a
+                    values[2*j+1] = b
+                }
+            }
+            it += 1
+        }
+        for k in 0..2u32 {
+            let ds: f32 = running[k]
+            ds += Tile.shuffle(ds,16)
+            ds += Tile.shuffle(ds,8)
+            let slot: u32 = t.warp*8+2*col+k
+            if row==0 {
+                sh[slot] = previous[k]
+                sh[16+slot] = ds
+            }
+            for j in 0..32u32 {
+                if j*8<width {
+                    sh[32+slot*width+8*j+row] = Warp.half(values[j]>>(k*16))
+                }
+            }
+        }
+        Warp.sync()
+        for q in 0..8u32 {
+            let m: f32 = largest(sh[q],sh[q+8])
+            let f0: f32 = std.f32.exp(sh[q]-m)
+            let f1: f32 = std.f32.exp(sh[q+8]-m)
+            let denom: f32 = Tile.mul(sh[16+q],f0)+Tile.mul(sh[24+q],f1)
+            let top: f32 = largest(peak[q],m)
+            let old: f32 = choose_real(peak[q]-top>=-20.0,std.f32.exp(peak[q]-top),0.0)
+            let fresh: f32 = choose_real(m-top>=-20.0,std.f32.exp(m-top),0.0)
+            norm[q] = Warp.madd(norm[q],old,Tile.mul(denom,fresh))
+            for j in 0..4u32 {
+                if j*64<width {
+                    let index: u32 = 32+q*width+j*64+t.tid
+                    let sum: f32 = Warp.madd(sh[index+8*width],f1,Tile.mul(sh[index],f0))
+                    acc[q*4+j] = Warp.madd(acc[q*4+j],old,Tile.mul(sum,fresh))
+                }
+            }
+            peak[q] = top
+        }
+        Warp.sync()
+    }
+    for q in 0..8u32 {
+        let slot: u32 = origin+q/2
+        let off: u32 = slot*p.n
+        let group: u32 = head+q%2
+        if slot<count {
+            for j in 0..4u32 {
+                if j*64<width {
+                    let i: u32 = j*64+t.tid
+                    let y: f32 = acc[q*4+j]/norm[q]
+                    if p.g!=0 {
+                        y *= sigmoid(v[off+p.g+(2*group+1)*width+i])
+                    }
+                    quantize(mut v,off+p.c,p.j+slot/32*p.d*width*10,slot%32,group*width+i,y)
+                }
+            }
+        }
+    }
+}

@@ -68,7 +68,7 @@ layout(set=0,binding=1,std430) readonly buffer Quads { vec4 quads[]; };
 
 priv fn shared_count(k: u64) -> u64 {
     match k { 5 => 4100, 9 | 10 | 22 => 8, 11 | 25 | 27 => 128,
-        20 => 32, 23 | 24 | 40 | 41 | 43 | 44 => 1160, _ => 4 }
+        20 => 32, 45 => 2080, 46 => 4128, 23 | 24 | 40 | 41 | 43 | 44 => 1160, _ => 4 }
 }
 
 priv fn prelude(cuda: bool, k: u64) -> str {

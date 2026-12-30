@@ -37,6 +37,12 @@ pub fn silu(x: f32) -> f32 {
     return x/(1.0+std.f32.exp(-x))
 }
 
+// Row masks 0, 3, 31, 127 and 511 pack independent decode or
+// prompt rows into the low bits of the dispatch index.
+pub fn panel_shift(mask: u32) -> u32 {
+    return pick(mask==511,4,pick(mask==127,2,0))
+}
+
 pub fn group_id(gid: u32, lanes: u32) -> u32 {
-    return gid>>pick(lanes==31,5,lanes&2)
+    return gid>>pick(lanes>=31,5+panel_shift(lanes),lanes&2)
 }

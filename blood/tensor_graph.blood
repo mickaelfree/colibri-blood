@@ -7,6 +7,7 @@ priv fn start_prompt(mut m: Model, length: u64, tail: u64) -> u64 {
     if m.gg.is_empty() || !m.gg[0].graph { return 0 }
     let d = std.hot.box_take<Device>(m.device)
     m.tensor = d.tensor
+    m.prompt_rows = d.prompt_rows
     d.prompt_start = m.position
     d.prompt_end = m.position+length
     d.tail = if d.tensor { tail } else { 0 }
@@ -23,7 +24,7 @@ priv fn tensor_prompt(mut m: Model, files: [std.ReadMap], ids: [u64], predict: b
     let at: u64 = 0
     let next: u64 = 0
     while at<ids.len() {
-        let n = std.num.min(32,ids.len()-at)
+        let n = std.num.min(m.prompt_rows,ids.len()-at)
         let x = Vec.with_capacity<f32>(c.dim*n)
         for id in ids[at..at+n] {
             if id>=c.vocab { fail Problem { message: "token outside vocabulary" } }

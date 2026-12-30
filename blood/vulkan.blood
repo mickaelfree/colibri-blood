@@ -82,7 +82,7 @@ priv const VK_11: u32 = 4198400
 
 priv struct Vulkan {
     api: VkApi = VkApi {}, dir: str = "", instance: u64 = 0, device: u64 = 0, queue: u64 = 0,
-    sms: u32 = 0, stream_k: bool = false, chunked: bool = false,
+    sms: u32 = 0, stream_k: bool = false, chunked: bool = false, context: bool = false,
     memory: Vec<u32> = [], max_buffer: u64 = 0, subgroups: bool = false,
     pool: u64 = 0, fence: u64 = 0, bindings: u64 = 0, layout: u64 = 0, descriptors: u64 = 0,
     set: u64 = 0, commands: Vec<u64> = [], pipelines: Vec<u64> = [], staging: Buffer = Buffer {}
@@ -145,12 +145,13 @@ priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
     let priority=native(d,0,[1065353216])
     let queue=native(d,1,[2,0,pair32(0,family.to_u64()),1,priority])
     let info=VkDeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue }
-    if candidate { vk_tensor_device(mut d,physical,mut info) }
+    if candidate { vk_tensor_device(mut d,physical,api>=VK_13 && version>=VK_13,mut info) }
     let status=Gpu.make_device(a.vkCreateDevice,physical,info,0,mut d.vk.device)
     if status!=0 && d.vk.sms!=0 {
         d.vk.sms=0
         d.vk.stream_k=false
         d.vk.chunked=false
+        d.vk.context=false
         let basic=VkDeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue }
         status=Gpu.make_device(a.vkCreateDevice,physical,basic,0,mut d.vk.device)
     }
@@ -172,7 +173,7 @@ priv fn vk_open(mut d: Device, dir: str) needs { Gpu, std.sys.Fs } fails { Probl
     let version: u32=4194304
     let enumerate=Gpu.symbol(d.lib,c"vkEnumerateInstanceVersion")
     if enumerate!=0 { check_driver(Gpu.vk_version(enumerate,mut version),"vkEnumerateInstanceVersion")? }
-    let use_api: u64=if version>=VK_12 { VK_12.to_u64() } else if version>=VK_11 { VK_11.to_u64() } else { 4194304 }
+    let use_api: u64=if version>=VK_13 { VK_13.to_u64() } else if version>=VK_12 { VK_12.to_u64() } else if version>=VK_11 { VK_11.to_u64() } else { 4194304 }
     let app=native(d,0,[0,0,0,0,0,pair32(0,use_api)])
     let instance=VkInstanceCreateInfo { p_application_info: app }
     check_driver(Gpu.make_instance(a.vkCreateInstance,instance,0,mut d.vk.instance),"vkCreateInstance")?
@@ -396,13 +397,19 @@ priv fn vk_record(mut d: Device, commands: [u32], index: u64) needs { Gpu, std.s
     let cmd=vk_begin(d,index+1)?
     let mode=vk_base_mode(index)
     let copy=d.vk.api.vkCmdCopyBuffer
-    Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[0,0,(d.dim+8)*4])
     let many=mode==4 || mode==5
     let batch=mode==2 || mode==3 || mode==7
-    let rows: u64=if many { 32 } else if batch { 4 } else { 1 }
+    let tile: u64=if index>=20 { PROMPT_ROWS } else if index>=18 { MID_ROWS } else { 32 }
+    let pitch=if index>=18 { d.logits-8 } else { d.pitch }
+    let work=if index>=18 { 8+tile*pitch } else { d.logits }
+    let rows: u64=if many { tile } else if batch { 4 } else { 1 }
+    let regions: Vec<u64>=[0,0,(d.dim+8)*4]
     for r in 1..rows {
-        Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[(8+r*d.dim)*4,(8+r*d.pitch)*4,d.dim*4])
+        regions.push((8+r*d.dim)*4)
+        regions.push((8+r*pitch)*4)
+        regions.push(d.dim*4)
     }
+    Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,rows.to_u32(),regions)
     vk_inputs(d,cmd)
     let projection=false
     let cached=false
@@ -412,9 +419,12 @@ priv fn vk_record(mut d: Device, commands: [u32], index: u64) needs { Gpu, std.s
     for i in 0..count {
         let c=commands[i*16..i*16+16]
         let op=if d.tensor {
-            vk_tensor_op(c,mode,d.pitch,d.logits.to_u32(),d.vk.sms,d.vk.stream_k,cached)
+            vk_tensor_op(c,mode,tile.to_u32(),pitch,work.to_u32(),d.vk.sms,d.vk.stream_k,cached)
         } else { shape_op(c,batch,d.pitch) }
-        if index>=8 && c[0]==5 {
+        if index>=22 && c[0]==5 {
+            op[0]=72
+            op[1]=c[1]*(tile.to_u32()/64)
+        } else if index>=8 && c[0]==5 {
             op[0]=if index>=16 && c[7]==128 { 70 } else { op[0]+44 }
         }
         if index>=16 && c[0]==7 && d.vk.chunked && d.width==256 { op[0]=71 }
@@ -426,10 +436,10 @@ priv fn vk_record(mut d: Device, commands: [u32], index: u64) needs { Gpu, std.s
         }
         let prepare=vk_preparation(op[0])
         if prepare!=0 && prepared!=prepare {
-            let aux=shape_op(c,false,d.pitch)
+            let aux=shape_op(c,false,pitch)
             aux[0]=prepare
-            aux[1]=if prepare==18 { c[5]/16*2 } else { c[5]/128*(op[14]+1) }
-            aux[11]=d.logits.to_u32()
+            aux[1]=if prepare==18 { c[5]/16*2*(tile.to_u32()/32) } else { c[5]/128*(op[14]+1) }
+            aux[11]=work.to_u32()
             aux[14]=op[14]
             vk_record_op(mut d,cmd,aux)?
             vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE)

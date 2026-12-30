@@ -4,7 +4,7 @@ namespace colibri
 // for single tokens and batches, with or without the vocabulary projection.
 priv struct Upload { name: str, offset: u64, dtype: u64 }
 priv struct Program {
-    tensor: bool = false,
+    tensor: bool = false, rows: u64 = 32,
     uploads: Vec<Upload> = [], commands: Vec<u32> = [],
     weights: u64 = 0, scratch: u64 = 8, body: u64 = 0
 }
@@ -126,8 +126,8 @@ priv fn make_program(state: Transformer, c: Config, tensor: bool, vulkan: bool) 
     let context = reserve(mut plan, std.num.max(qd, values))
     let gate = reserve(mut plan, c.inner)
     let up = reserve(mut plan, c.inner)
-    // Tile-major Q8_1 data lives in the first row's unused classifier
-    // space while processing the prompt, never across graph invocations.
+    // Transposed activations use the first row's classifier space on
+    // narrow prompts. Wider tiles share one table after all live rows.
     let longest = std.num.max(std.num.max(d,c.inner),std.num.max(values,qd))
     let work = if cooperative { 16*longest } else if tensor { 10*longest } else { 0 }
     let logits = reserve(mut plan, std.num.max(c.vocab,work))
@@ -135,6 +135,17 @@ priv fn make_program(state: Transformer, c: Config, tensor: bool, vulkan: bool) 
     // Each batch row owns its temporaries. Histories live after all rows.
     let pitch = plan.scratch - 8
     plan.scratch += (if tensor { 31 } else { 3 }) * pitch
+    if cooperative && !hybrid && w==128 && (d*PROMPT_ROWS+8)*4<=STAGING {
+        // A wide prefill only needs the classifier after the last row
+        // has been selected. Overlay its memory with compact activations
+        // and a single transposed input shared by all weight rows.
+        plan.rows = PROMPT_ROWS
+        plan.scratch = std.num.max(plan.scratch,8+plan.rows*(logits-8+longest/2))
+    }
+    if tensor && !vulkan && !hybrid && c.heads%(2*kv)==0 {
+        plan.rows = PROMPT_ROWS
+        plan.scratch = std.num.max(plan.scratch,8+plan.rows*(logits-8+longest/32*10))
+    }
     for i in 0..c.layers {
         let p = "blk.$i"
         let pre = parameter(mut plan, g, "$p.attn_norm.weight", [d])?
@@ -240,6 +251,7 @@ priv fn upload_program(state: Transformer, c: Config, files: [std.ReadMap], devi
         make_program(state,c,true,!d.cuda) catch { Problem { message: _ } => make_program(state,c,false,!d.cuda)? }
     } else { make_program(state,c,false,!d.cuda)? }
     d.tensor = plan.tensor
+    d.prompt_rows = plan.rows
     d.heads = c.heads
     d.kv_heads = state.kv_heads
     d.width = state.width

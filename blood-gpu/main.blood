@@ -128,7 +128,8 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
                 if cuda { params.push("float *sh") }
             } else {
                 let item = field.split(": ")
-                params.push("${spelling(item[1],cuda)} ${item[0]}")
+                let qualifier = if sig[0].starts_with("vk_cm_") { "const in " } else { "" }
+                params.push("${qualifier}${spelling(item[1],cuda)} ${item[0]}")
             }
         }
         if cuda { code.push("__device__ __forceinline__ ") }
@@ -142,6 +143,10 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
 // Fail the build if the compiler host violates the representation and
 // slot-addressing assumptions used by the target programs.
 priv fn check_host() {
+    assert group_id(511,127)==3 && group_id(512,511)==1
+    let masked=vk_cm_causal(0,1,1.0,64,64)
+    assert vk_cm_exponent(0,1,masked)==0.0 && vk_cm_reciprocal(0,0,2.0)==0.5
+    assert vk_cm_peak_reduce(masked,-3.0)==vk_cm_higher(0,0,-3.0,masked)
     assert expand_nibbles(4660)==16909060
     assert vk_mm_column(20,3,7)==7 && vk_mm_offset(20,3,7)==3
     assert vk_mm_column(21,1,6)==6 && vk_mm_offset(21,1,6)==2
@@ -161,12 +166,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     if args.len()!=1 { return 2 }
     let cuda = args[0]=="cuda"
     let k = if cuda { 0 } else { std.num.parse_u64(args[0]) ?? 99 }
-    if k>=72 { return 2 }
     let names = ["pack","dense","norm",if cuda { "swiglu" } else { "vk_swiglu" },"rope","attend","convolve","recurrent",
                  "gated_norm","argmax","argmax","project","packed","packed","packed","packed","packed","packed",
                  "pack_k","matrix_q8","rms","activate","rotate","flash","flash","conv","delta","rms_gate",
                  "mm_vector","mm_vector","mm_vector","mm_vector","mm_vector","mm_vector",
-                 "mm_prompt","mm_prompt","mm_prompt","mm_vector","mm_vector","mm_vector","flash","flash","matrix_q8","flash","flash"]
+                 "mm_prompt","mm_prompt","mm_prompt","mm_vector","mm_vector","mm_vector","flash","flash","matrix_q8","flash","flash","flash_prompt","flash_prompt"]
     let shaders = [
         "vk_prepare_half","vk_mm","vk_mm","vk_mm","vk_flash","vk_flash","vk_flash","vk_flash",
         "vk_vector","vk_vector","vk_vector","vk_vector","vk_vector","vk_vector",
@@ -175,17 +179,18 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         "vk_vector","vk_vector","vk_vector","vk_vector","vk_vector","vk_vector",
         "vk_pack","vk_rms","vk_activate","vk_rotate","vk_conv","vk_delta","vk_gate","vk_vector","vk_vector",
         "vk_mmvq","vk_mmvq","vk_mmvq","vk_mmvq",
-        "vk_flash","vk_flash","vk_flash","vk_flash","vk_flash","vk_chunk"
+        "vk_flash","vk_flash","vk_flash","vk_flash","vk_flash","vk_chunk","vk_context","vk_mm","vk_mm","vk_mm","vk_mm","vk_mm","vk_mm"
     ]
+    if k>=18+shaders.len() { return 2 }
     let sources = Map.new<str,str>()
     let files: Vec<str> = ["matrices","attention","recurrent","projections"]
     if cuda {
-        for file in ["tensor_k","tensor_norm","tensor_attention","tensor_delta"] {
+        for file in ["tensor_k","tensor_norm","tensor_attention","tensor_delta","tensor_context"] {
             files.push(file.clone())
         }
     }
     if !cuda && k>=18 {
-        files = ["vk_k","vk_prompt","vk_attention","vk_delta","vk_chunk"]
+        files = ["vk_k","vk_prompt","vk_attention","vk_delta","vk_chunk","vk_context"]
     }
     let wanted = if k>=18 { shaders[k-18] } else { names[k] }
     for file in files {
@@ -203,6 +208,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
         if k>=18 {
             output.push(helpers(std.sys.Fs.read_text("tile_math.blood")?,false,false))
             output.push(helpers(std.sys.Fs.read_text("vk_math.blood")?,false,false))
+            if k==72 { output.push(helpers(std.sys.Fs.read_text("vk_context_math.blood")?,false,false)) }
             if k==71 { output.push(helpers(std.sys.Fs.read_text("vk_chunk_math.blood")?,false,false)) }
         }
         let .Some(s) = sources.get_view(wanted) else { return 1 }

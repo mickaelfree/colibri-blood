@@ -3,34 +3,47 @@ namespace kernels
 // Transpose to 16x16 half tiles. Incomplete columns read the final
 // embedding, but no padded result ever enters the causal state.
 pub fn vk_prepare_half(p: Op, t: Thread, mut v: [f32]) needs { Tile } {
-    let index: u32 = t.group*128+t.tid
-    let token: u32 = index%256/8
+    let panel: u32 = t.group&(p.m>>5)
+    let offset: u32 = panel*32
+    // Wide matrix kernels read whole groups of panels, including
+    // columns masked at the end of the last group.
+    let span: u32 = pick(p.m==511,128,pick(p.m==127,64,32))
+    if offset/span*span>=uint_of(v[7]) {
+        return
+    }
+    let index: u32 = (t.group>>panel_shift(p.m))*128+t.tid
+    let token: u32 = offset+index%256/8
     let k: u32 = index/256*16+index%8*2
     let src: u32 = uint_min(token,uint_of(v[7])-1)*p.n+p.b+k
-    v[p.j+index] = bits(Tile.pair(v[src],v[src+1]))
+    v[p.j+panel*p.d*16+index] = bits(Tile.pair(v[src],v[src+1]))
 }
 
-// A subgroup expands the K block once for both 16-row activation
-// panels, covering up to 32 prompt positions and eight weight rows.
+// Expand each K block once for two, four or eight 16-row activation
+// panels. A subgroup covers up to 128 positions and eight weight rows.
 // Each inner segment accumulates in half precision and joins the
 // output in FP32. Keep the original row counts across fused launches
 // to reproduce the device-dependent split and Stream-K boundaries.
 pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
-    let row: u32 = t.group*8
-    let n: u32 = uint_of(v[7])
-    if row>=p.e {
+    let wide: bool = t.kind>=73
+    let large: bool = t.kind>=76
+    let kind: u32 = pick(wide,t.kind-pick(large,57,54),t.kind)
+    let panels: u32 = pick(wide,pick(large,8,4),2)
+    let index: u32 = pick(wide,t.group*4+t.warp,t.group)
+    let offset: u32 = (index*panels*16)&p.m
+    let row: u32 = (index>>pick(wide,pick(large,2,1),panel_shift(p.m)))*8
+    if row>=p.e || offset>=uint_of(v[7]) {
         return
     }
-    let q6: bool = t.kind==21
-    let q5: bool = t.kind==20
-    let q8: bool = t.kind==43
+    let n: u32 = uint_min(panels*16,uint_of(v[7])-offset)
+    let q6: bool = kind==21
+    let q5: bool = kind==20
+    let q8: bool = kind==43
     let pitch: u32 = pick(q6,56,pick(q5,48,40))
     let blocks: u32 = p.d/256
     let stride: u32 = blocks*pitch
     let i: u32 = t.lane/4
     let j: u32 = t.lane%4
-    let result: FloatTile = Spv.accum32(0.0)
-    let next: FloatTile = Spv.accum32(0.0)
+    let result: [FloatTile;8] = [Spv.accum32(0.0);8]
     let split: u32 = p.h
     let extent: u32 = p.f
     let local: u32 = row
@@ -40,7 +53,7 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
         local = (row-p.f)%p.g
     }
     let sms: u32 = p.k
-    // The local tile has 32 columns. Partition the inner dimension
+    // Partition the inner dimension
     // using the full prompt geometry, including earlier local tiles.
     let length: u32 = uint_of(v[6])
     let bm: u32 = 32
@@ -79,7 +92,7 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
     let groups: u32 = uint_max(1,uint_min(sms,units))
     let spread: u32 = units/groups
     let border: u32 = units%groups*(spread+1)
-    let origin: u32 = blocks*(local/bm+rows*(uint_of(v[2])/bn))
+    let origin: u32 = blocks*(local/bm+rows*((uint_of(v[2])+offset)/bn))
     let step: u32 = (blocks+split-1)/split*256
     // Stream-K stores the group which completes this tile in the
     // destination. The fixup adds preceding groups from left to right.
@@ -104,8 +117,7 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
             }
             step = (length-x%length)*256
         }
-        let total: HalfTile = Spv.accum16(0.0)
-        let upper: HalfTile = Spv.accum16(0.0)
+        let total: [HalfTile;8] = [Spv.accum16(0.0);8]
         let stop: u32 = uint_min(first+step,p.d)
         // Every segment starts at the boundary of a 256-value block.
         let kk: u32 = first
@@ -138,9 +150,9 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
                     if q8 {
                         value = signed_byte(Warp.byte_at(w,base+2+at))*scale
                     } else {
-                        let h: u32 = side*8+vk_mm_column(t.kind,j,u)
-                        let offset: u32 = vk_mm_offset(t.kind,j,u)
-                        let ix: u32 = field*4+offset
+                        let h: u32 = side*8+vk_mm_column(kind,j,u)
+                        let bitoff: u32 = vk_mm_offset(kind,j,u)
+                        let ix: u32 = field*4+bitoff
                         if q6 {
                             // Constant bit positions let the compiler remove unused Q6 fields.
                             let lo: u32 = w[base+2*h]
@@ -155,7 +167,7 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
                             let factor: f32 = signed_byte((w[meta+side*2+u/4]>>(8*field))&255)
                             value = Spv.mul16(scale*factor,q)
                         } else {
-                            let val: u32 = (w[base+2*h+field/2]>>(field%2*16+offset*4))&15
+                            let val: u32 = (w[base+2*h+field/2]>>(field%2*16+bitoff*4))&15
                             if q5 {
                                 val |= ((w[base+32+h/2]>>(16*(h%2)+ix))&1)<<4
                             }
@@ -168,24 +180,23 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
                         Spv.write_b(mut high,u%4,value)
                     }
                 }
-                let x: LeftTile = Spv.left(0.0)
-                let y: LeftTile = Spv.left(0.0)
-                let src: u32 = p.j+k*16
-                Spv.read_rows(mut x,v,src,8)
-                Spv.read_rows(mut y,v,src+256,8)
-                total = Spv.add16(x,low,total)
-                total = Spv.add16(y,high,total)
-                if n>16 {
-                    Spv.read_rows(mut x,v,src+128,8)
-                    Spv.read_rows(mut y,v,src+384,8)
-                    upper = Spv.add16(x,low,upper)
-                    upper = Spv.add16(y,high,upper)
+                for b in 0..panels {
+                    if wide || b*16<n {
+                        let x: LeftTile = Spv.left(0.0)
+                        let y: LeftTile = Spv.left(0.0)
+                        let src: u32 = p.j+(offset/32+b/2)*p.d*16+k*16+b%2*128
+                        Spv.read_rows(mut x,v,src,8)
+                        Spv.read_rows(mut y,v,src+256,8)
+                        total[b] = Spv.add16(x,low,total[b])
+                        total[b] = Spv.add16(y,high,total[b])
+                    }
                 }
             }
             kk += 256
         }
-        result = Spv.accumulate(result,total)
-        next = Spv.accumulate(next,upper)
+        for b in 0..panels {
+            result[b] = Spv.accumulate(result[b],total[b])
+        }
         if stream && first==finish && finish>0 {
             first = 0
         } else {
@@ -198,10 +209,9 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
     for u in 0..4u32 {
         let token: u32 = i+u/2*8
         let dest: u32 = row+j*2+u%2
-        if token<n && dest<p.e {
-            v[token*p.n+p.c+dest] = Spv.value32(result,u)
-            if token+16<n {
-                v[(token+16)*p.n+p.c+dest] = Spv.value32(next,u)
+        for b in 0..panels {
+            if token+16*b<n && dest<p.e {
+                v[(offset+token+16*b)*p.n+p.c+dest] = Spv.value32(result[b],u)
             }
         }
     }

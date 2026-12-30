@@ -1,0 +1,59 @@
+namespace kernels
+
+// Single-split, 128-channel attention. All 256 invocations cooperate
+// on one 64-row query tile. The causal mask and strided store also
+// cover inactive rows, which are outside the live prompt range.
+pub fn vk_context(p: Op, t: Thread, mut v: [f32]) needs { Warp, Spv } {
+    let head: u32 = t.group%p.d
+    let origin: u32 = t.group/p.d*64
+    let count: u32 = uint_of(v[7])
+    if origin>=count {
+        return
+    }
+    let pos: u32 = uint_of(v[0])+origin
+    let stop: u32 = pos+uint_min(count-origin,64)
+    let kd: u32 = 128*p.e
+    let cache: u32 = p.b+head/(p.d/p.e)*64
+    let query: Context = Spv.context(0.0)
+    Spv.fetch(mut query,v,origin*p.n+p.a+head*128,p.n)
+    let scaled: QBlock = Spv.query(Spv.kv_scale(query,Warp.rsqrt(128.0)))
+    let num: Weighted = Spv.weighted(0.0)
+    let den: Attention = Spv.att(0.0)
+    let top: Attention = Spv.att(-bits(1900671690))
+    let start: u32 = 0
+    while start<stop {
+        let first: u32 = cache+start*kd
+        let key: KBlock = Spv.key(0.0)
+        Spv.fetch_key(mut key,v,first,kd)
+        let score: Attention = Spv.scores(scaled,key,Spv.att(0.0))
+        if start+63>pos {
+            let unmasked: Attention = score
+            Spv.mask(mut score,unmasked,pos,start)
+        }
+        let peak: Attention = Spv.att(0.0)
+        Spv.peak(mut peak,score)
+        peak = Spv.att_add(peak,Spv.att(2.0793))
+        let current: Attention = peak
+        Spv.higher(mut peak,current,top)
+        let decay: Attention = Spv.att(0.0)
+        Spv.exponent(mut decay,Spv.att_sub(top,peak))
+        let shifted: Attention = Spv.att_sub(score,peak)
+        Spv.exponent(mut score,shifted)
+        top = peak
+        let probs: Prob = Spv.prob(score)
+        let norm: Attention = Spv.sum_prob(probs,Spv.ones(1.0),Spv.att(0.0))
+        den = Spv.att_add(Spv.att_mul(den,decay),norm)
+        let gain: Context = Spv.context(0.0)
+        Spv.broadcast(mut gain,decay)
+        let values: VBlock = Spv.value(0.0)
+        Spv.fetch_value(mut values,v,first+kd/2,kd)
+        num = Spv.output(probs,values,Spv.half_mul(num,Spv.half_out(gain)))
+        start += 64
+    }
+    let scale: Context = Spv.context(0.0)
+    Spv.broadcast(mut scale,den)
+    let divisor: Context = scale
+    Spv.reciprocal(mut scale,divisor)
+    let result: Context = Spv.full_mul(Spv.full_out(num),scale)
+    Spv.put(mut v,result,origin*p.n+p.c+head*128,p.n)
+}

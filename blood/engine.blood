@@ -16,7 +16,7 @@ priv struct Block {
 }
 
 priv struct Model {
-    batch: bool = false, tensor: bool = false,
+    batch: bool = false, tensor: bool = false, prompt_rows: u64 = 32,
     gg: Vec<Transformer> = [],
     device: u64 = 0, config: Config, embed: Option<Tensor> = .None, norm: Vec<f32>, head: Vec<f32>,
     blocks: Vec<Block>, position: u64 = 0

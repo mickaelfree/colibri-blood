@@ -5,7 +5,7 @@ namespace kernels
 // ordinary layer norms. Preserve the final rounded square at width 1536.
 pub fn vk_rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Tile, Warp } {
     let slot: u32 = t.group&p.m
-    if p.m==31 && slot>=uint_of(v[7]) {
+    if p.m>=31 && slot>=uint_of(v[7]) {
         return
     }
     let off: u32 = slot*p.n
@@ -85,7 +85,7 @@ pub fn vk_rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { T
 
 pub fn vk_activate(p: Op, t: Thread, mut v: [f32]) {
     let slot: u32 = t.group&p.m
-    if p.m==31 && slot>=uint_of(v[7]) {
+    if p.m>=31 && slot>=uint_of(v[7]) {
         return
     }
     let j: u32 = slot*p.n+group_id(t.group,p.m)*128+t.tid
@@ -97,7 +97,7 @@ pub fn vk_activate(p: Op, t: Thread, mut v: [f32]) {
 // lanes write complete pairs, including the unrotated tail of Qwen3.5.
 pub fn vk_rotate(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Spv, Tile } {
     let slot: u32 = t.group&p.m
-    if p.m==31 && slot>=uint_of(v[7]) {
+    if p.m>=31 && slot>=uint_of(v[7]) {
         return
     }
     let off: u32 = slot*p.n
@@ -224,10 +224,10 @@ pub fn vk_flash(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp, Spv
     let chunks: u32 = width/16
     let row: u32 = t.lane/4
     let col: u32 = t.lane%4
-    let groups: u32 = pick(p.m==31,8,1)
+    let groups: u32 = pick(p.m>=31,(p.m+1)/4,1)
     let head: u32 = t.group/groups
     let origin: u32 = t.group%groups*4
-    let count: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    let count: u32 = pick(p.m>=31,uint_of(v[7]),p.m+1)
     if origin>=count {
         return
     }

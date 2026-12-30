@@ -1,7 +1,8 @@
 namespace colibri
 
 priv const VK_12: u32 = 4202496
-priv const VK_PROGRAMS: u64 = 72
+priv const VK_13: u32 = 4206592
+priv const VK_PROGRAMS: u64 = 79
 
 // VkExtensionProperties has a 256 byte name followed by a uint32_t.
 priv fn vk_supports(data: [u8], name: str) -> bool {
@@ -40,6 +41,34 @@ priv fn vk_bfloat(records: [u32]) -> bool {
     false
 }
 
+// VkCooperativeMatrixFlexibleDimensionsPropertiesNV has a 56-byte
+// stride on LP64, including its type and extension link. The dense
+// attention kernel uses groups of 256 with both FP16 and FP32 sums.
+priv fn vk_flexible(records: [u32]) -> bool {
+    let half=false
+    let full=false
+    for i in 0..records.len()/14 {
+        let r=records[14*i..14*i+14]
+        if r[4]==0 || r[5]==0 || r[6]==0 || 64%r[4]!=0 || 64%r[5]!=0 || 64%r[6]!=0 ||
+           r[7]!=0 || r[8]!=0 || r[11]!=0 || r[12]!=2 || r[13]!=256 { continue }
+        if r[9]==0 && r[10]==0 { half=true }
+        if r[9]==1 && r[10]==1 { full=true }
+    }
+    half && full
+}
+
+priv fn vk_context_shapes(d: Device, physical: u64) -> bool needs { Gpu } {
+    let get=Gpu.symbol(d.lib,c"vkGetInstanceProcAddr")
+    if get==0 { return false }
+    let fp=Gpu.vk_address(get,d.vk.instance,c"vkGetPhysicalDeviceCooperativeMatrixFlexibleDimensionsPropertiesNV")
+    if fp==0 { return false }
+    let records=Vec.filled<u32>(1024*14,0)
+    for i in 0..1024 { records[i*14]=1000593001 }
+    let count: u32=1024
+    if Gpu.vk_matrices(fp,physical,mut count,mut records)!=0 || count>1024 { return false }
+    vk_flexible(records[..count.to_u64()*14])
+}
+
 priv fn vk_tensor_shapes(mut d: Device, physical: u64) -> bool needs { Gpu } {
     let get=Gpu.symbol(d.lib,c"vkGetInstanceProcAddr")
     if get==0 { return false }
@@ -62,7 +91,7 @@ priv fn vk_field(ptr: u64, offset: u64) -> u32 needs { Gpu } {
 // The per-lane cooperative fragment map is specific to NVIDIA.
 // Unsupported devices retain the general graph and never load these
 // shaders. No optional feature is requested before it has been queried.
-priv fn vk_tensor_device(mut d: Device, physical: u64, mut info: VkDeviceCreateInfo) needs { Gpu } {
+priv fn vk_tensor_device(mut d: Device, physical: u64, modern: bool, mut info: VkDeviceCreateInfo) needs { Gpu } {
     let enumerate=Gpu.symbol(d.lib,c"vkEnumerateDeviceExtensionProperties")
     let props=Gpu.symbol(d.lib,c"vkGetPhysicalDeviceProperties2")
     let feats=Gpu.symbol(d.lib,c"vkGetPhysicalDeviceFeatures2")
@@ -76,7 +105,9 @@ priv fn vk_tensor_device(mut d: Device, physical: u64, mut info: VkDeviceCreateI
        !vk_tensor_shapes(mut d,physical) { return }
 
     // Query SM count, compute-stage support and round-to-nearest-even.
-    let sm=native(d,8,[1000154001,0,0])
+    let flexible=modern && vk_supports(list,"VK_NV_cooperative_matrix2") && vk_context_shapes(d,physical)
+    let limits=if flexible { native(d,18,[1000593002,0,0,0]) } else { 0 }
+    let sm=native(d,8,[1000154001,limits,0])
     let matrix=native(d,9,[1000506002,sm,0])
     let rounding=native(d,10,[1000197000,matrix,0,0,0,0,0,0,0,0,0])
     let data=Vec.filled<u32>(256,0)
@@ -90,7 +121,10 @@ priv fn vk_tensor_device(mut d: Device, physical: u64, mut info: VkDeviceCreateI
     // SPIR-V 1.5 cooperative operations require full compute subgroups.
     let bf=if d.vk.chunked && vk_supports(list,"VK_KHR_shader_bfloat16") &&
         vk_supports(list,"VK_NV_cooperative_matrix2") { native(d,17,[1000141000,0,0,0]) } else { 0 }
-    let subgroup=native(d,16,[1000225002,bf,0])
+    let extra=if limits!=0 && vk_field(limits,16)>=256 && vk_field(limits,20)>=128 {
+        native(d,19,[1000593000,bf,0,0,0,0])
+    } else { 0 }
+    let subgroup=native(d,16,[1000225002,if extra!=0 { extra } else { bf },0])
     let dot=native(d,11,[1000280000,subgroup,0])
     let coop=native(d,12,[1000506000,dot,0])
     let memory=native(d,13,[1000211000,coop,0,0])
@@ -107,15 +141,24 @@ priv fn vk_tensor_device(mut d: Device, physical: u64, mut info: VkDeviceCreateI
     // Clear other returned flags, including robust access and int8.
     d.vk.chunked=bf!=0 && vk_field(bf,16)!=0 && vk_field(bf,24)!=0
     if d.vk.chunked { let _=native(d,17,[1000141000,0,1,1]) }
-    let _=native(d,16,[1000225002,if d.vk.chunked { bf } else { 0 },pair32(0,1)])
+    let tail=if d.vk.chunked { bf } else { 0 }
+    d.vk.context=extra!=0 && vk_field(extra,16)!=0 && vk_field(extra,20)!=0 &&
+        vk_field(extra,24)!=0 && vk_field(extra,28)!=0 && vk_field(extra,32)!=0
+    if d.vk.context {
+        tail=native(d,19,[1000593000,tail,pair32(1,1),pair32(1,1),1,0])
+    }
+    let _=native(d,16,[1000225002,tail,pair32(0,1)])
     let _=native(d,11,[1000280000,subgroup,1])
     let _=native(d,12,[1000506000,dot,1])
     let _=native(d,13,[1000211000,coop,1,0])
     let _=native(d,14,[1000082000,memory,1])
     info.p_next=half
-    info.enabled_extension_count=if d.vk.chunked { 4 } else { 3 }
-    info.pp_enabled_extension_names=native(d,15,[c"VK_KHR_cooperative_matrix".as_ptr(),c"VK_KHR_shader_integer_dot_product".as_ptr(),
-        c"VK_EXT_subgroup_size_control".as_ptr(),c"VK_KHR_shader_bfloat16".as_ptr()])
+    let names: Vec<u64>=[c"VK_KHR_cooperative_matrix".as_ptr(),c"VK_KHR_shader_integer_dot_product".as_ptr(),
+        c"VK_EXT_subgroup_size_control".as_ptr()]
+    if d.vk.chunked { names.push(c"VK_KHR_shader_bfloat16".as_ptr()) }
+    if d.vk.context { names.push(c"VK_NV_cooperative_matrix2".as_ptr()) }
+    info.enabled_extension_count=names.len().to_u32()
+    info.pp_enabled_extension_names=native(d,15,names)
     d.vk.sms=sms
     d.vk.stream_k=vk_supports(list,"VK_NV_cooperative_matrix2")
 }
@@ -158,4 +201,27 @@ test "Vulkan enables chunked recurrence only with BF16 products and FP32 accumul
     r[10]=1
     r[5]=8
     assert !vk_bfloat(r)
+}
+
+test "workgroup attention requires compatible half and full accumulator shapes" {
+    let r=Vec.filled<u32>(28,0)
+    for i in 0..2 {
+        let start=14*i
+        r[start+4]=32
+        r[start+5]=32
+        r[start+6]=16
+        r[start+9]=i.to_u32()
+        r[start+10]=i.to_u32()
+        r[start+12]=2
+        r[start+13]=256
+    }
+    assert vk_flexible(r) && !vk_flexible(r[..14]) && !vk_flexible(r[14..])
+    for column in [4u64,5,6,7,8,9,10,11,12,13] {
+        let keep=r[column]
+        r[column]=3
+        assert !vk_flexible(r)
+        r[column]=keep
+    }
+    r[6]=0
+    assert !vk_flexible(r)
 }

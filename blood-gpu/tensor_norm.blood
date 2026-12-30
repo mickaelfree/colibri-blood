@@ -5,7 +5,7 @@ namespace kernels
 // the last residual for its final FFN and classifier.
 pub fn rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Tile } {
     let slot: u32 = t.group&p.m
-    if p.m==31 && slot>=uint_of(v[7]) {
+    if p.m>=31 && slot>=uint_of(v[7]) {
         return
     }
     let off: u32 = slot*p.n
@@ -13,7 +13,7 @@ pub fn rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp
     if p.h!=0 {
         src = (uint_of(v[7])-1)*p.n
     }
-    let table: u32 = pick(p.m==31,p.j,0)
+    let table: u32 = pick(p.m>=31,p.j+slot/32*p.e*10,0)
     let i: u32 = t.tid*4
     while i < p.e {
         let x: Quad = Warp.quad(v,src+p.a+i)
@@ -61,19 +61,19 @@ pub fn rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp
         let data: u32 = (Tile.round_byte(a*inv)&255)|((Tile.round_byte(b*inv)&255)<<8)
         data |= ((Tile.round_byte(c*inv)&255)<<16)|(Tile.round_byte(d*inv)<<24)
         let total: f32 = octet_sum(as_float(Tile.dot(data,16843009,0)))
-        store_group(mut v,off+p.c,table,slot,i,data,scale,total)
+        store_group(mut v,off+p.c,table,slot%32,i,data,scale,total)
         i += 512
     }
 }
 
 pub fn activate(p: Op, t: Thread, mut v: [f32]) needs { Warp, Tile } {
     let slot: u32 = t.group&p.m
-    if p.m==31 && slot>=uint_of(v[7]) {
+    if p.m>=31 && slot>=uint_of(v[7]) {
         return
     }
     let off: u32 = slot*p.n
     let i: u32 = group_id(t.group,p.m)*128+t.tid
     let y: f32 = silu(v[off+p.a+i])*v[off+p.b+i]
     Warp.sync()
-    quantize(mut v,off+p.a,pick(p.m==31,p.j,0),slot,i,y)
+    quantize(mut v,off+p.a,pick(p.m>=31,p.j+slot/32*p.d*10,0),slot%32,i,y)
 }

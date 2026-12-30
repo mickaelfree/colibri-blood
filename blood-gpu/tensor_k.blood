@@ -264,9 +264,9 @@ pub fn mm_prompt(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Tile } 
     let q6: bool = t.kind==36
     let q5: bool = t.kind==35
     let words: u32 = pick(q6,56,pick(q5,48,40))
-    let origin: u32 = t.group%2*16
+    let origin: u32 = t.group*16&p.m
     let n: u32 = uint_of(v[7])
-    let warp_row: u32 = (t.group/2*4+t.warp)*8
+    let warp_row: u32 = (group_id(t.group*16,p.m)*4+t.warp)*8
     if origin>=n || warp_row>=p.e {
         return
     }
@@ -313,14 +313,14 @@ pub fn mm_prompt(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Tile } 
         let sum: [f32;4] = [0.0;4]
         while bl < end {
             let base: u32 = p.a+(row*blocks+bl)*words
-            let input: u32 = p.j+2560*bl
+            let input: u32 = p.j+origin/32*p.d*10+2560*bl
             let partial: [f32;4] = [0.0;4]
             for h in 0..8u32 {
                 if q6 || h<4 {
                     let x: [u32;8] = [0;8]
                     for c in 0..2u32 {
                         let token: u32 = uint_min(origin+c*8+t.lane/4,n-1)
-                        let src: u32 = input+token*16+pick(q6,h/2,h)*512+lane*4
+                        let src: u32 = input+token%32*16+pick(q6,h/2,h)*512+lane*4
                         let values: Quad = Warp.quad(v,src)
                         x[c*4] = word(values.x)
                         x[c*4+1] = word(values.y)
@@ -373,7 +373,7 @@ pub fn mm_prompt(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Tile } 
                                     d = dots.y
                                 }
                                 let token: u32 = uint_min(origin+c*8+lane*2+j,n-1)
-                                let at: u32 = input+token+pick(q6,h,sg)*32
+                                let at: u32 = input+token%32+pick(q6,h,sg)*32
                                 if q6 {
                                     if second == 0 {
                                         lower[idx] = d*sc

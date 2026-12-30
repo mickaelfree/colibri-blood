@@ -1,0 +1,28 @@
+namespace kernels
+
+pub fn vk_cm_causal(row: u32, col: u32, x: f32, pos: u32, start: u32) -> f32 {
+    if col+start<=pos+row {
+        return x
+    }
+    return -bits(2139095039)
+}
+
+pub fn vk_cm_keep(x: f32, y: f32) -> f32 {
+    return x
+}
+
+pub fn vk_cm_higher(row: u32, col: u32, x: f32, y: f32) -> f32 {
+    return largest(x,y)
+}
+
+pub fn vk_cm_exponent(row: u32, col: u32, x: f32) -> f32 {
+    return std.f32.exp(x)
+}
+
+pub fn vk_cm_reciprocal(row: u32, col: u32, x: f32) -> f32 {
+    return 1.0/x
+}
+
+pub fn vk_cm_peak_reduce(x: f32, y: f32) -> f32 {
+    return largest(x,y)
+}

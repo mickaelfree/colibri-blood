@@ -1,6 +1,6 @@
 namespace colibri
 
-priv const CUDA_PROGRAMS: u64 = 45
+priv const CUDA_PROGRAMS: u64 = 47
 
 priv struct CuApi {
     cuDeviceGetAttribute: u64 = 0, cuInit: u64 = 0, cuDeviceGet: u64 = 0, cuDevicePrimaryCtxRetain: u64 = 0,
@@ -12,12 +12,13 @@ priv struct CuApi {
     cuMemcpyHtoDAsync_v2: u64 = 0, cuMemcpyDtoHAsync_v2: u64 = 0, cuLaunchKernel: u64 = 0,
     cuStreamBeginCapture_v2: u64 = 0, cuStreamEndCapture: u64 = 0, cuGraphInstantiateWithFlags: u64 = 0,
     cuGraphUpload: u64 = 0, cuGraphLaunch: u64 = 0, cuGraphDestroy: u64 = 0,
-    cuGraphExecDestroy: u64 = 0,
+    cuGraphExecDestroy: u64 = 0, cuMemcpy2DAsync_v2: u64 = 0,
 }
 
 priv fn cuda_api(lib: u64) -> CuApi needs { Gpu } fails { Problem } {
     CuApi {
         cuInit: load_entry(lib,c"cuInit")?,
+        cuMemcpy2DAsync_v2: load_entry(lib,c"cuMemcpy2DAsync_v2")?,
         cuDeviceGetAttribute: load_entry(lib,c"cuDeviceGetAttribute")?,
         cuDeviceGet: load_entry(lib,c"cuDeviceGet")?,
         cuDevicePrimaryCtxRetain: load_entry(lib,c"cuDevicePrimaryCtxRetain")?,
@@ -105,7 +106,7 @@ priv fn cu_prepare(mut d: Device, size: u64) needs { Gpu } fails { Problem } {
     let total: u64 = 0
     check_driver(Gpu.mem_info(d.cu.api.cuMemGetInfo_v2,mut available,mut total),"cuMemGetInfo")?
     if size+TILE > available { fail Problem { message: "insufficient CUDA memory for resident graph" } }
-    let rows: u64 = if d.tensor { 32 } else { 4 }
+    let rows: u64 = if d.tensor { d.prompt_rows } else { 4 }
     check_driver(Gpu.pinned(d.cu.api.cuMemHostAlloc,mut d.cu.host,(rows*d.dim+8)*4,0),"cuMemHostAlloc")?
 }
 
@@ -143,7 +144,8 @@ priv fn cu_dispatch(d: Device, w: Buffer, op: [u32]) needs { Gpu } fails { Probl
     let _=Gpu.words(p,op,64)
     let _=Gpu.wide(p+64,[w.handle,d.scratch.handle],16)
     let kernel=d.cu.functions[op[0].to_u64()]
-    check_driver(Gpu.kernel(d.cu.api.cuLaunchKernel,kernel,op[1],1,1,128,1,1,0,d.cu.stream,
+    let threads: u32=if op[0]==45 || op[0]==46 { 64 } else { 128 }
+    check_driver(Gpu.kernel(d.cu.api.cuLaunchKernel,kernel,op[1],1,1,threads,1,1,0,d.cu.stream,
         [p,p+64,p+72],0),"cuLaunchKernel")?
 }
 
@@ -170,24 +172,29 @@ priv fn cu_project(d: Device, b: Buffer, x: [f32], mut y: [f32], inner: u64, dty
     cu_read(d,x.len(),mut y)?
 }
 
-priv fn capture_ops(d: Device, commands: [u32], mode: u64) needs { Gpu } fails { Problem } {
+priv fn capture_ops(d: Device, commands: [u32], index: u64) needs { Gpu } fails { Problem } {
     let a=d.cu.api
     let host=d.cu.host
     let v=d.scratch.handle
     let stream=d.cu.stream
     check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v,host,(d.dim+8)*4,stream),"capture input")?
+    let mode=cu_base_mode(index)
+    let tile=cu_tile(index)
+    let pitch=if index>=10 { d.logits-8 } else { d.pitch }
+    let work=if index>=10 { 8+tile*pitch } else { d.logits }
     let batch = tensor_batch(mode)
     let many = mode==4 || mode==5
-    let rows: u64 = if many { 32 } else if batch { 4 } else { 1 }
+    let rows: u64 = if many { tile } else if batch { 4 } else { 1 }
     if rows>1 {
-        for r in 1..rows {
-            check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v+(8+r*d.pitch)*4,host+(8+r*d.dim)*4,
-                d.dim*4,stream),"capture batch input")?
-        }
+        // One pitched host-to-device copy for all remaining embeddings.
+        // CUDA_MEMCPY2D on LP64, memory types HOST (1) and DEVICE (2).
+        let rect: [u64;16]=[0,0,1,host+(8+d.dim)*4,0,0,d.dim*4,
+                            0,0,2,0,v+(8+pitch)*4,0,pitch*4,d.dim*4,rows-1]
+        check_driver(Gpu.copy_rows(a.cuMemcpy2DAsync_v2,rect,stream),"capture batch input")?
     }
     for i in 0..commands.len()/16 {
         let cmd = commands[i*16..i*16+16]
-        let op = if d.tensor { tensor_op(cmd,mode,d.pitch,d.logits,d.cu.sms) } else { shape_op(cmd,batch,d.pitch) }
+        let op = if d.tensor { tensor_op(cmd,index,pitch,work,d.cu.sms) } else { shape_op(cmd,batch,d.pitch) }
         cu_dispatch(d,d.weights,op)?
     }
     if mode%2==1 || mode>=6 {

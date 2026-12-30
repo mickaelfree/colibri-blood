@@ -77,7 +77,54 @@ pub struct BfRight { tag: u32 }
 @derive(Copy)
 pub struct Square { tag: u32 }
 
+@derive(Copy)
+pub struct Context { tag: u32 }
+@derive(Copy)
+pub struct QBlock { tag: u32 }
+@derive(Copy)
+pub struct KBlock { tag: u32 }
+@derive(Copy)
+pub struct VBlock { tag: u32 }
+@derive(Copy)
+pub struct Attention { tag: u32 }
+@derive(Copy)
+pub struct Prob { tag: u32 }
+@derive(Copy)
+pub struct UnitBlock { tag: u32 }
+@derive(Copy)
+pub struct Weighted { tag: u32 }
+
 pub service Spv {
+    fn context(x: f32) -> Context
+    fn kv_scale(a: Context, b: f32) -> Context
+    fn query(x: Context) -> QBlock
+    fn key(x: f32) -> KBlock
+    fn value(x: f32) -> VBlock
+    fn att(x: f32) -> Attention
+    fn prob(x: Attention) -> Prob
+    fn ones(x: f32) -> UnitBlock
+    fn weighted(x: f32) -> Weighted
+    fn fetch(mut a: Context, v: [f32], index: u32, stride: u32)
+    fn fetch_key(mut a: KBlock, v: [f32], index: u32, stride: u32)
+    fn fetch_value(mut a: VBlock, v: [f32], index: u32, stride: u32)
+    fn put(mut v: [f32], a: Context, index: u32, stride: u32)
+    fn scores(a: QBlock, b: KBlock, c: Attention) -> Attention
+    fn sum_prob(a: Prob, b: UnitBlock, c: Attention) -> Attention
+    fn output(a: Prob, b: VBlock, c: Weighted) -> Weighted
+    fn mask(mut out: Attention, a: Attention, pos: u32, step: u32)
+    fn peak(mut out: Attention, a: Attention)
+    fn broadcast(mut out: Context, a: Attention)
+    fn higher(mut out: Attention, a: Attention, b: Attention)
+    fn exponent(mut out: Attention, a: Attention)
+    fn reciprocal(mut out: Context, a: Context)
+    fn att_add(a: Attention, b: Attention) -> Attention
+    fn att_sub(a: Attention, b: Attention) -> Attention
+    fn att_mul(a: Attention, b: Attention) -> Attention
+    fn half_out(a: Context) -> Weighted
+    fn full_out(a: Weighted) -> Context
+    fn half_mul(a: Weighted, b: Weighted) -> Weighted
+    fn full_mul(a: Context, b: Context) -> Context
+
     fn bf(x: f32) -> f32
     fn bf_a(x: f32) -> BfLeft
     fn bf_b(x: f32) -> BfRight

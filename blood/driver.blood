@@ -32,6 +32,7 @@ extern service Gpu {
     @indirect fn upload(fp: u64, dst: u64, @ptr data: [u8], n: u64) -> i32
     @indirect fn upload_f(fp: u64, dst: u64, @ptr data: [f32], n: u64) -> i32
     @indirect fn download(fp: u64, @ptr mut out: [f32], src: u64, n: u64) -> i32
+    @indirect fn copy_rows(fp: u64, @ptr rect: [u64], stream: u64) -> i32
     @indirect fn transfer(fp: u64, dst: u64, src: u64, size: u64, stream: u64) -> i32
     @indirect fn kernel(fp: u64, fun: u64, x: u32, y: u32, z: u32, bx: u32, by: u32, bz: u32,
         shared: u32, stream: u64, @ptr args: [u64], extra: u64) -> i32
@@ -95,7 +96,7 @@ priv struct Buffer { handle: u64 = 0, memory: u64 = 0, host: u64 = 0, size: u64 
 priv struct GpuSlot { tiles: Vec<Buffer> = [], id: u64, rows: u64, cols: u64, inner: u64, dtype: u64 }
 priv struct Device {
     heads: u64 = 0, kv_heads: u64 = 0, width: u64 = 0,
-    tensor: bool = false, prompt_end: u64 = 0, prompt_start: u64 = 0, tail: u64 = 0,
+    tensor: bool = false, prompt_rows: u64 = 32, prompt_end: u64 = 0, prompt_start: u64 = 0, tail: u64 = 0,
     lib: u64, cuda: bool, scratchpad: u64, cu: Cuda = Cuda {}, vk: Vulkan = Vulkan {},
     weights: Buffer = Buffer {}, scratch: Buffer = Buffer {}, slots: Map<u64,GpuSlot> = Map.new(),
     dim: u64 = 0, words: u64 = 0, pitch: u64 = 0, logits: u64 = 0, vocab: u64 = 0, ready: bool = false

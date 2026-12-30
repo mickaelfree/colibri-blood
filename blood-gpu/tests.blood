@@ -111,3 +111,31 @@ test "Vulkan prompt lanes address all packed K fields exactly once" {
         for found in seen { assert found }
     }
 }
+
+test "row masks map every prompt and decode slot to its original group" {
+    for mask in [0u32,3,31,127,511] {
+        for gid in 0..(mask+1)*11 {
+            assert group_id(gid,mask)==gid/(mask+1)
+            assert (gid&mask)==gid%(mask+1)
+        }
+        if mask>=31 { assert (1u32<<panel_shift(mask))*32==mask+1 }
+    }
+}
+
+test "wide kernel geometry keeps each reduction in bounds" {
+    assert shared_count(45)==32+16*128 && shared_count(46)==32+16*256
+    assert vk_local_size(72)==256
+    for k in 73..79 { assert vk_local_size(k)==4*32 }
+}
+
+test "workgroup causal masking handles a nonzero query offset" {
+    for i in 0..64u32 {
+        for j in 0..64u32 {
+            let x=vk_cm_causal(i,j,0.5,300,320)
+            if 320+j>300+i { assert x< -1.0 } else { assert x==0.5 }
+        }
+    }
+    assert vk_cm_higher(0,0,0.25,0.5)==0.5
+    assert vk_cm_peak_reduce(3.0,2.0)==3.0
+    assert vk_cm_exponent(0,0,0.0)==1.0 && vk_cm_reciprocal(0,0,2.0)==0.5
+}

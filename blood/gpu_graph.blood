@@ -5,7 +5,17 @@ priv fn block_words(dtype: u64) -> u64 {
 }
 
 // The first eight words are shared with the host. A recorded program reads
-// one or four contiguous embeddings and produces up to four greedy IDs.
+// a contiguous block of embeddings and produces up to four greedy IDs.
+priv const PROMPT_ROWS: u64 = 512
+priv const MID_ROWS: u64 = 128
+
+// Only wide dense prompts reach these modes. Each pair has a body
+// variant followed by the same graph with the final classifier.
+priv fn dense_mode(cuda: bool, rows: u64, single: bool) -> u64 {
+    if cuda { if rows<=MID_ROWS { 10 } else { 12 } }
+    else if rows<=MID_ROWS { 18 } else if single { 22 } else { 20 }
+}
+
 priv fn begin_graph(mut d: Device, weights: u64, scratch: u64, dim: u64) needs { Gpu, std.sys.Fs } fails { Problem } {
     if weights == 0 || weights > (4294967295-STAGING)/4 || dim == 0 || dim > 65536 ||
        scratch < dim+8 || scratch > 1073741823 { fail Problem { message: "invalid graph geometry" } }
@@ -76,9 +86,17 @@ priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu, std
             fail Problem { message: "invalid GPU command $i" }
         }
     }
-    let modes: u64 = if !d.tensor { 4 } else if d.cuda { 10 } else { VK_MODES }
+    let dense = d.prompt_rows>32
+    if dense && (d.logits<8+d.dim || 8+d.prompt_rows*(d.logits-8)>d.scratch.size/4 ||
+        (!d.cuda && (8+d.dim*d.prompt_rows)*4>STAGING)) {
+        fail Problem { message: "invalid dense prompt layout" }
+    }
+    let modes: u64 = if !d.tensor { 4 }
+        else if d.cuda { if dense { 14 } else { 10 } }
+        else if !dense { 18 }
+        else if d.vk.context { VK_MODES } else { 22 }
     for mode in 0..modes {
-        let base = if d.cuda { mode } else { vk_base_mode(mode) }
+        let base = if d.cuda { cu_base_mode(mode) } else { vk_base_mode(mode) }
         let end = if base%2 == 1 || base>=6 { count } else { body }
         if d.cuda { cu_record(mut d,commands[..end*16],mode)? }
         else { vk_record(mut d,commands[..end*16],mode)? }
@@ -108,12 +126,14 @@ priv fn gpu_step(device: u64, x: [f32], pos: u64, predict: bool, mut out: [u32])
     let span=piece.end-piece.start
     let many=d.tensor && span>vector_limit(d.cuda,d.vk.stream_k)
     let rows=if many && d.dim>0 { x.len()/d.dim } else { n }
-    if !d.ready || (n!=1 && n!=4) || x.len()!=d.dim*rows || rows==0 || rows>32 ||
+    if !d.ready || (n!=1 && n!=4) || x.len()!=d.dim*rows || rows==0 || rows>d.prompt_rows ||
        pos+rows>4096 || (many && (n!=1 || pos+rows>piece.end)) {
         fail Problem { message: "invalid graph input" }
     }
     let mode: u64 = (if predict { 1 } else { 0 }) + (if n==4 { 2 } else { 0 })
-    if many { mode+=4 }
+    if many {
+        mode+=if d.cuda && rows>32 { dense_mode(true,rows,false) } else { 4 }
+    }
     else if d.tensor && span>=2 {
         mode = if n==4 { 7 } else { 6 }
         if d.cuda && span>4 { mode+=2 }
@@ -124,7 +144,10 @@ priv fn gpu_step(device: u64, x: [f32], pos: u64, predict: bool, mut out: [u32])
         let end=if span>0 { pos-offset+span } else { pos+1 }
         let wide=span>=32 && d.width==128
         length=vk_split_size(span,end,d.width,d.heads,d.kv_heads,d.vk.sms.to_u64())
-        if wide || (d.vk.chunked && d.width==256 && span>=64) { mode+=12 }
+        // The workgroup attention kernel has one softmax accumulator.
+        // Fall back to the split reduction whenever a second is needed.
+        if rows>32 { mode+=dense_mode(false,rows,d.vk.context && length*64>=pos+rows)-4 }
+        else if wide || (d.vk.chunked && d.width==256 && span>=64) { mode+=12 }
         else if length>1 && end>32 { mode+=8 }
     }
     let host = if d.cuda { d.cu.host } else { d.vk.staging.host }
@@ -152,4 +175,18 @@ priv fn gpu_logits(device: u64, row: u64, mut output: [f32]) needs { Gpu } fails
     if !d.ready || row >= 4 || output.len()!=d.vocab { fail Problem { message: "invalid logits size" } }
     if d.cuda { cu_read(d,d.logits+row*d.pitch,mut output)? }
     else { vk_read(d,d.logits+row*d.pitch,mut output)? }
+}
+
+test "dense prompt graphs cover the same rows on both devices" {
+    for rows in [33u64,64,127,128,129,255,256,257,511,512] {
+        let cu=dense_mode(true,rows,false)
+        assert cu_tile(cu)>=rows && cu_tile(cu+1)==cu_tile(cu)
+        assert cu_base_mode(cu)==4 && cu_base_mode(cu+1)==5
+        for single in [false,true] {
+            let vk=dense_mode(false,rows,single)
+            assert vk_base_mode(vk)==4 && vk_base_mode(vk+1)==5
+            assert vk+1<VK_MODES && (vk==22)==(rows>128 && single)
+            assert (vk==18)==(cu==10) && (cu==10)==(rows<=128)
+        }
+    }
 }

@@ -18,6 +18,15 @@ priv fn partitions(rows: u64, cols: u64, gated: bool, sms: u64) -> u32 {
 // Modes 4/5 process 1..32 active prompt rows. Modes 6/7 handle
 // two to four prompt columns with four K partitions. Modes 8/9
 // have five to eight prompt columns and only two K partitions.
+// 10/11 and 12/13 extend 4/5 to dense 128- and 512-row graphs.
+priv fn cu_base_mode(index: u64) -> u64 {
+    if index>=10 { 4+index%2 } else { index }
+}
+
+priv fn cu_tile(index: u64) -> u64 {
+    if index>=12 { PROMPT_ROWS } else if index>=10 { MID_ROWS } else { 32 }
+}
+
 priv fn tensor_batch(mode: u64) -> bool {
     mode==2 || mode==3 || mode==7 || mode==9
 }
@@ -41,18 +50,20 @@ test "attention tile width depends on GQA and the segment" {
     assert cuda_attention(6,8,2,256)==43 && cuda_attention(1,8,2,256)==24
 }
 
-priv fn tensor_op(cmd: [u32], mode: u64, pitch: u64, logits: u64, sms: u64) -> [u32;16] {
+priv fn tensor_op(cmd: [u32], index: u64, pitch: u64, logits: u64, sms: u64) -> [u32;16] {
+    let mode=cu_base_mode(index)
+    let tile=cu_tile(index).to_u32()
     let batch = tensor_batch(mode)
     let many = mode==4 || mode==5
     let op = shape_op(cmd,false,pitch)
     let k = cmd[0]
     let last = cmd[13]==1 && (k==1 || k==2 || k==3 || k>=12)
     let big = many && !last && k!=9 && k!=10
-    op[14] = if big { 31 } else if batch { 3 } else { 0 }
+    op[14] = if big { tile-1 } else if batch { 3 } else { 0 }
     if k>=12 {
         if big {
             op[0] = 34+k-12
-            op[1] = (cmd[6]+31)/32*2
+            op[1] = (cmd[6]+31)/32*(tile/16)
             let gated = cmd[9]!=0
             op[9] = partitions(cmd[7].to_u64(),cmd[5].to_u64(),gated,sms)
             op[10] = partitions(cmd[8].to_u64(),cmd[5].to_u64(),gated,sms)
@@ -75,6 +86,12 @@ priv fn tensor_op(cmd: [u32], mode: u64, pitch: u64, logits: u64, sms: u64) -> [
         if k==5 { op[12]=sms.to_u32() }
         if k==7 { op[1]=cmd[1]/4 }
         if k!=6 && k!=7 { op[1]*=op[14]+1 }
+        // Each block consumes two heads of one KV group and four rows.
+        // Draft and short prompts keep the single-head reduction.
+        if k==5 && big && cmd[6]>0 && cmd[5]%(2*cmd[6])==0 {
+            op[0]=if cmd[7]==128 { 45 } else { 46 }
+            op[1]=cmd[1]*(tile/8)
+        }
     } else if batch { op[1]*=4 }
     op
 }
@@ -221,4 +238,37 @@ test "prompt geometry respects physical batches and both hybrid checkpoints" {
     assert last.start==646 && last.end==650
     let long=prompt_range(0,2000,4,1024)
     assert long.start==1024 && long.end==1484
+}
+
+test "CUDA prompt attention pairs heads only within the same KV group" {
+    let att: [u32;16]=[5,12,8,1024,2048,12,2,128,0,0,0,0,0,0,0,0]
+    for mode in [4u64,5,10,11,12,13] {
+        let tile=cu_tile(mode).to_u32()
+        for width in [128u32,256] {
+            att[7]=width
+            let op=tensor_op(att,mode,65536,35000,48)
+            assert op[0]==(if width==128 { 45 } else { 46 })
+            assert op[1]*8==att[1]*tile && op[14]==tile-1
+        }
+    }
+    att[7]=128
+    att[6]=4
+    let odd=tensor_op(att,4,65536,35000,48)
+    assert odd[0]==40 && odd[1]==12*32
+    att[6]=2
+    let draft=tensor_op(att,3,65536,35000,48)
+    assert draft[0]==23 && draft[1]==12*4 && draft[14]==3
+}
+
+test "CUDA K blocks preserve the last single-row projection on wide prompts" {
+    let c: [u32;16]=[12,1536,64,2048,4096,1024,6144,3072,3072,1,0,0,0,0,0,0]
+    for mode in [11u64,13] {
+        let tile=cu_tile(mode).to_u32()
+        c[13]=0
+        let mm=tensor_op(c,mode,65536,400000,48)
+        assert mm[0]==34 && mm[1]*32*16==6144*tile && mm[14]==tile-1
+        c[13]=1
+        let tail=tensor_op(c,mode,65536,400000,48)
+        assert tail[0]==28 && tail[1]==768 && tail[14]==0
+    }
 }
