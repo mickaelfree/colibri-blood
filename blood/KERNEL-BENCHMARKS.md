@@ -1,110 +1,174 @@
-# Kernels Blood 0.5 face à llama.cpp et Blood 0.4
+# Qwen avec Blood 0.6 et llama.cpp sur RTX 2080 SUPER
 
-Sur les trois GGUF Qwen Q4_K_M testés sur RTX 2080 SUPER, Blood 0.5 conserve **18 sorties sur 18** de [Blood 0.4](https://github.com/mickaelfree/colibri-blood/tree/c3b44224bc20a7062c843d8a71ed35d9dd7f27be). Face au serveur officiel de [llama.cpp b13810](https://github.com/ggml-org/llama.cpp/releases/tag/b13810) sur le même pilote, la correspondance est intégrale dans **14 cas sur 18**. Les trois dialogues CUDA et l’amorce anglaise Qwen2.5 Vulkan divergent. Dans ces quatre cas, les deux pilotes de llama.cpp diffèrent aussi entre eux. Blood rend la même séquence sur les deux pilotes et suit l’une des deux références. Ce constat est limité aux entrées testées.
+Sur les trois GGUF Q4_K_M testés, **les 18 générations de 128 tokens reproduisent exactement celles de llama.cpp**. Les deux modes Blood donnent ce résultat, avec et sans anticipation. L’audit séparé confirme aussi l’égalité bit à bit des 424 083 456 scores de sortie en FP32 par mode.
 
-Les tableaux donnent les médianes de six essais à chaud. Les débits sont en tokens par seconde. Les deux colonnes de durée donnent **llama.cpp / Blood 0.5** en millisecondes. Le préfixe compte les tokens de sortie identiques à llama.cpp avant la première différence. Un préfixe de 128 signifie que les 128 identifiants sont identiques. Une ligne avec une divergence compare deux textes différents de même longueur.
+En mode par défaut, le débit médian de décodage progresse de **+4,7 % à +46,0 %** par rapport à Blood 0.5 selon le cas. La médiane des 18 gains atteint +17,9 %. Face à llama.cpp, les gains vont de +20,7 % à +288,5 %. Ces chiffres concernent le décodage à chaud sur une seule machine.
 
-## Dialogue en français
+## Les quatre écarts corrigés
 
-« Explique simplement pourquoi le ciel est bleu et donne un exemple. » au format de conversation Qwen. Le prompt compte 21 tokens pour Qwen3.5 et 23 pour les deux autres.
+La [version 0.5](https://github.com/mickaelfree/colibri-blood/blob/b1b8dc3195a0a69005a119655ad24ba4e73c6d15/blood/KERNEL-BENCHMARKS.md) reproduisait 14 des 18 réponses. Les positions ci-dessous commencent à 1 et excluent le prompt. Chaque identifiant correspond au premier token qui divergeait.
 
-| Qwen | Pilote | llama.cpp | Blood 0.4 | Blood 0.5 | vs 0.4 | vs llama.cpp | Premier token | Requête | Préfixe |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2.5 1,5B | CUDA | 222,6 | 222,5 | 244,7 | +10,0 % | +9,9 % | 9,3 / 30,4 | 581,3 / 551,7 | 105/128 |
-| 2.5 1,5B | Vulkan | 205,7 | 212,6 | 224,9 | +5,8 % | +9,3 % | 14,7 / 36,1 | 632,2 / 600,7 | 128/128 |
-| 3 0,6B | CUDA | 364,7 | 395,2 | 411,7 | +4,2 % | +12,9 % | 6,1 / 15,1 | 360,0 / 324,4 | 26/128 |
-| 3 0,6B | Vulkan | 267,4 | 361,3 | 391,6 | +8,4 % | +46,4 % | 9,7 / 19,0 | 488,8 / 346,5 | 128/128 |
-| 3.5 0,8B | CUDA | 266,0 | 337,2 | 368,4 | +9,2 % | +38,5 % | 19,7 / 16,3 | 496,9 / 364,6 | 30/128 |
-| 3.5 0,8B | Vulkan | 217,9 | 384,1 | 402,8 | +4,9 % | +84,9 % | 34,6 / 18,8 | 630,2 / 337,6 | 128/128 |
+| Modèle | Pilote | Entrée | Position | ID en 0.5 | ID en 0.6 et llama.cpp | Suite identique en 0.6 |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Qwen3 0,6B | CUDA | Dialogue | 27 | `2874` | `21321` | 128/128 |
+| Qwen3.5 0,8B | CUDA | Dialogue | 31 | `501` | `3847` | 128/128 |
+| Qwen2.5 1,5B | CUDA | Dialogue | 106 | `41744` | `662` | 128/128 |
+| Qwen2.5 1,5B | Vulkan | Lune | 43 | `7937` | `11108` | 128/128 |
 
-L’évolution du débit par rapport à Blood 0.4 va de +4,2 % à +10,0 % pour cette entrée.
+Dans ces quatre cas, les deux serveurs officiels CUDA et Vulkan divergent eux-mêmes. La comparaison associe donc toujours chaque exécution à la référence **du même pilote**. Les [tests des archives](tools/test_kernel_audit.py) vérifient que les prompts et les sorties officielles sont identiques à ceux de la [série 0.5](tools/kernel-0.5.csv).
 
-Pour ce dialogue, les intervalles ci-dessous vont de l’essai le plus lent à l’essai le plus rapide en tokens par seconde. Ils donnent une idée des fluctuations d’une exécution à l’autre.
+Les [kernels Blood](../blood-gpu/README.md) et les plans [CUDA](tensor_schedule.blood) et [Vulkan](vk_schedule.blood) tiennent compte de la quantification des activations, de l’ordre des réductions et des arrondis intermédiaires. Le moteur adapte le découpage de l’attention à la longueur du cache et celui des blocs récurrents de Qwen3.5 aux positions de sauvegarde. La [vérification des suites anticipées](lookup.blood) respecte les changements de découpage en cours de génération. Le moteur n’utilise aucun des fichiers de référence pendant l’inférence.
 
-| Qwen | Pilote | llama.cpp | Blood 0.4 | Blood 0.5 |
-| --- | --- | ---: | ---: | ---: |
-| 2.5 1,5B | CUDA | 206–233 | 194–233 | 224–248 |
-| 2.5 1,5B | Vulkan | 198–213 | 210–220 | 219–234 |
-| 3 0,6B | CUDA | 330–379 | 369–404 | 402–419 |
-| 3 0,6B | Vulkan | 232–300 | 352–363 | 382–395 |
-| 3.5 0,8B | CUDA | 218–284 | 179–361 | 332–412 |
-| 3.5 0,8B | Vulkan | 186–221 | 379–389 | 228–406 |
+## Débit de décodage en tokens par seconde
 
-## Amorce en anglais
+Les colonnes indiquent les médianes de 10 mesures par moteur et par cas. Les pourcentages utilisent les valeurs avant arrondi.
 
-« In 1969, the first astronaut to walk on the Moon was » compte 16 tokens. Certaines suites générées se répètent. Le nom interne `long` désigne la continuation. Toutes les entrées de ce test sont courtes.
+- **Dialogue** reprend la demande « Explique simplement pourquoi le ciel est bleu et donne un exemple. » au format de conversation du modèle.
+- **Lune** complète « In 1969, the first astronaut to walk on the Moon was ». Le nom historique de ce prompt court dans les CSV est `long`.
+- **Suite** complète « 1, 2, 3, 4, 5, 6, ». Les 128 tokens produits ne comportent que 12 identifiants distincts sur les trois modèles.
 
-| Qwen | Pilote | llama.cpp | Blood 0.4 | Blood 0.5 | vs 0.4 | vs llama.cpp | Premier token | Requête | Préfixe |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2.5 1,5B | CUDA | 218,9 | 329,4 | 347,1 | +5,4 % | +58,6 % | 9,0 / 20,9 | 592,4 / 390,0 | 128/128 |
-| 2.5 1,5B | Vulkan | 205,5 | 306,5 | 305,8 | -0,2 % | +48,8 % | 13,1 / 24,3 | 633,5 / 440,4 | 42/128 |
-| 3 0,6B | CUDA | 371,2 | 461,5 | 469,7 | +1,8 % | +26,5 % | 5,6 / 10,2 | 351,8 / 281,4 | 128/128 |
-| 3 0,6B | Vulkan | 263,2 | 430,2 | 442,2 | +2,8 % | +68,0 % | 11,0 / 12,6 | 496,2 / 303,6 | 128/128 |
-| 3.5 0,8B | CUDA | 266,8 | 893,1 | 895,2 | +0,2 % | +235,5 % | 18,4 / 12,5 | 494,0 / 157,1 | 128/128 |
-| 3.5 0,8B | Vulkan | 209,8 | 805,8 | 813,3 | +0,9 % | +287,6 % | 33,9 / 13,8 | 645,5 / 174,7 | 128/128 |
+La suite et certaines réponses à « Lune » contiennent beaucoup de répétitions. Sur Qwen3.5, la réponse à « Lune » comporte 20 identifiants distincts sur 128 tokens. Ces cas favorisent l’anticipation. Le dialogue et le contrôle unitaire donnent de meilleurs repères pour un texte peu répétitif.
 
-L’évolution du débit par rapport à Blood 0.4 va de -0,2 % à +5,4 % pour cette entrée.
+### Mode par défaut avec anticipation
 
-## Suite numérique
+Blood peut vérifier jusqu’à quatre positions ensemble quand une suite se répète dans le contexte. Seuls les tokens acceptés comptent. Il n’y a aucun modèle auxiliaire. llama.cpp conserve son décodage standard.
 
-« 1, 2, 3, 4, 5, 6, » compte 17 tokens. Les chiffres changent et les séparateurs reviennent à intervalles réguliers. Ce cas favorise la prédiction de motifs.
+| Modèle | Pilote | Entrée | llama.cpp | Blood 0.5 | Blood 0.6 | Gain sur 0.5 | Gain sur llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1,5B | CUDA | Dialogue | 241,5 | 250,6 | **291,5** | +16,3 % | +20,7 % |
+| Qwen3 0,6B | CUDA | Dialogue | 358,6 | 393,7 | **442,8** | +12,5 % | +23,5 % |
+| Qwen3.5 0,8B | CUDA | Dialogue | 335,2 | 414,2 | **466,9** | +12,7 % | +39,3 % |
+| Qwen2.5 1,5B | Vulkan | Dialogue | 218,2 | 237,8 | **290,4** | +22,1 % | +33,1 % |
+| Qwen3 0,6B | Vulkan | Dialogue | 298,0 | 401,8 | **505,2** | +25,7 % | +69,6 % |
+| Qwen3.5 0,8B | Vulkan | Dialogue | 267,3 | 412,6 | **432,2** | +4,7 % | +61,7 % |
+| Qwen2.5 1,5B | CUDA | Lune | 241,2 | 355,0 | **439,5** | +23,8 % | +82,2 % |
+| Qwen3 0,6B | CUDA | Lune | 357,1 | 435,0 | **535,5** | +23,1 % | +50,0 % |
+| Qwen3.5 0,8B | CUDA | Lune | 311,4 | 928,1 | **1 146,6** | +23,5 % | +268,1 % |
+| Qwen2.5 1,5B | Vulkan | Lune | 211,1 | 323,6 | **371,5** | +14,8 % | +76,0 % |
+| Qwen3 0,6B | Vulkan | Lune | 306,0 | 458,6 | **548,2** | +19,5 % | +79,2 % |
+| Qwen3.5 0,8B | Vulkan | Lune | 272,1 | 820,4 | **875,5** | +6,7 % | +221,7 % |
+| Qwen2.5 1,5B | CUDA | Suite | 243,5 | 578,0 | **767,9** | +32,9 % | +215,4 % |
+| Qwen3 0,6B | CUDA | Suite | 384,8 | 834,8 | **1 218,5** | +46,0 % | +216,6 % |
+| Qwen3.5 0,8B | CUDA | Suite | 302,6 | 929,5 | **1 175,7** | +26,5 % | +288,5 % |
+| Qwen2.5 1,5B | Vulkan | Suite | 215,2 | 497,2 | **550,7** | +10,8 % | +155,9 % |
+| Qwen3 0,6B | Vulkan | Suite | 323,7 | 876,2 | **993,1** | +13,3 % | +206,8 % |
+| Qwen3.5 0,8B | Vulkan | Suite | 270,3 | 818,6 | **866,0** | +5,8 % | +220,4 % |
 
-| Qwen | Pilote | llama.cpp | Blood 0.4 | Blood 0.5 | vs 0.4 | vs llama.cpp | Premier token | Requête | Préfixe |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 2.5 1,5B | CUDA | 224,7 | 302,6 | 559,5 | +84,9 % | +149,0 % | 9,4 / 23,4 | 577,1 / 252,5 | 128/128 |
-| 2.5 1,5B | Vulkan | 207,0 | 282,1 | 468,6 | +66,1 % | +126,4 % | 15,0 / 28,1 | 630,1 / 299,7 | 128/128 |
-| 3 0,6B | CUDA | 360,1 | 558,5 | 1028,6 | +84,2 % | +185,6 % | 6,1 / 11,4 | 363,8 / 135,5 | 128/128 |
-| 3 0,6B | Vulkan | 250,5 | 498,0 | 858,6 | +72,4 % | +242,7 % | 10,1 / 14,3 | 527,0 / 168,0 | 128/128 |
-| 3.5 0,8B | CUDA | 180,9 | 477,5 | 865,3 | +81,2 % | +378,3 % | 29,5 / 14,2 | 747,2 / 165,4 | 128/128 |
-| 3.5 0,8B | Vulkan | 209,4 | 477,5 | 795,9 | +66,7 % | +280,1 % | 35,2 / 15,4 | 642,2 / 179,0 | 128/128 |
+### Un token à la fois
 
-L’évolution du débit par rapport à Blood 0.4 va de +66,1 % à +84,9 % pour cette entrée.
+Le réglage `--batch 1` désactive l’anticipation au décodage. La préparation du prompt conserve ses produits matriciels par blocs. Le gain minimal mesuré dans cette deuxième série est de +6,4 % sur la version 0.5 et de +12,9 % sur llama.cpp.
 
-## Premiers écarts
+| Modèle | Pilote | Entrée | llama.cpp | Blood 0.5 | Blood 0.6 | Gain sur 0.5 | Gain sur llama.cpp |
+| --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen2.5 1,5B | CUDA | Dialogue | 244,5 | 235,9 | **279,6** | +18,6 % | +14,4 % |
+| Qwen3 0,6B | CUDA | Dialogue | 382,7 | 417,7 | **493,8** | +18,2 % | +29,0 % |
+| Qwen3.5 0,8B | CUDA | Dialogue | 335,0 | 393,5 | **439,5** | +11,7 % | +31,2 % |
+| Qwen2.5 1,5B | Vulkan | Dialogue | 219,1 | 230,4 | **285,0** | +23,7 % | +30,0 % |
+| Qwen3 0,6B | Vulkan | Dialogue | 327,7 | 405,9 | **512,1** | +26,2 % | +56,3 % |
+| Qwen3.5 0,8B | Vulkan | Dialogue | 263,1 | 394,0 | **421,7** | +7,0 % | +60,3 % |
+| Qwen2.5 1,5B | CUDA | Lune | 241,3 | 241,8 | **281,9** | +16,6 % | +16,8 % |
+| Qwen3 0,6B | CUDA | Lune | 377,5 | 412,8 | **498,9** | +20,9 % | +32,2 % |
+| Qwen3.5 0,8B | CUDA | Lune | 337,6 | 400,0 | **449,9** | +12,5 % | +33,3 % |
+| Qwen2.5 1,5B | Vulkan | Lune | 222,0 | 233,7 | **284,8** | +21,9 % | +28,2 % |
+| Qwen3 0,6B | Vulkan | Lune | 321,1 | 410,2 | **514,6** | +25,4 % | +60,3 % |
+| Qwen3.5 0,8B | Vulkan | Lune | 261,9 | 395,2 | **422,2** | +6,8 % | +61,2 % |
+| Qwen2.5 1,5B | CUDA | Suite | 249,4 | 241,6 | **281,5** | +16,5 % | +12,9 % |
+| Qwen3 0,6B | CUDA | Suite | 376,4 | 433,0 | **475,1** | +9,7 % | +26,2 % |
+| Qwen3.5 0,8B | CUDA | Suite | 335,0 | 401,9 | **441,1** | +9,8 % | +31,7 % |
+| Qwen2.5 1,5B | Vulkan | Suite | 227,0 | 233,1 | **286,9** | +23,1 % | +26,4 % |
+| Qwen3 0,6B | Vulkan | Suite | 321,4 | 412,7 | **516,4** | +25,1 % | +60,7 % |
+| Qwen3.5 0,8B | Vulkan | Suite | 266,9 | 397,0 | **422,5** | +6,4 % | +58,3 % |
 
-La position commence à 1 après le prompt. Les mots sont les fragments obtenus par `--detokenize` avec le GGUF de chaque ligne. Les espaces initiaux sont omis.
+Les deux tableaux proviennent de séries distinctes. Les performances de llama.cpp changent aussi entre les deux séries. Pour comparer les moteurs, utilise les valeurs d’une même ligne. Sur une entrée peu répétitive, l’anticipation peut coûter plus cher que les tokens qu’elle économise.
 
-| Modèle | Pilote | Entrée | Position | llama.cpp | Blood 0.5 |
-| --- | --- | --- | ---: | --- | --- |
-| Qwen3 | CUDA | Dialogue | 27 | 21321 · physics | 2874 · reason |
-| Qwen3.5 | CUDA | Dialogue | 31 | 3847 · comment | 501 · le |
-| Qwen2.5 | CUDA | Dialogue | 106 | 662 · en | 41744 · pendant |
-| Qwen2.5 | Vulkan | Amorce anglaise | 43 | 11108 · Thomas | 7937 · Michael |
+## Latence sur le dialogue
 
-## Calcul et vérification
+Chaque cellule donne les médianes dans l’ordre **llama.cpp / Blood 0.5 / Blood 0.6** avec les réglages par défaut. La première durée est le `prompt_ms` interne, sur une entrée déjà tokenisée. La deuxième va de l’envoi de la requête HTTP à la lecture intégrale du JSON, sans streaming. Sur les trois entrées réunies, Blood 0.6 termine la requête entière plus vite que les deux autres moteurs dans 18 cas sur 18.
 
-- Les [kernels](../blood-gpu/README.md) sont écrits et vérifiés en Blood. Un générateur spécialisé émet du CUDA C++ et du GLSL pour `nvcc` et `glslc`. La réduction du maximum utilise quatre sous-groupes et une barrière par bloc. En cas d’égalité, le plus petit identifiant gagne.
-- Le [format des poids résidents](../blood-gpu/README.md#poids-résidents) économise 32 octets par bloc de 256 poids Q4_K, Q5_K ou Q6_K. Les échelles se reconstruisent à partir des facteurs GGUF pendant la projection. Le fichier sur disque ne change pas.
-- Le [traitement du prompt](main.blood) regroupe les deux ou trois dernières positions quand il reste assez de place. Le masque causal rend les positions de remplissage invisibles aux positions utiles. Seules les positions réelles avancent le contexte.
-- La [recherche de motifs](lookup.blood) examine trois répétitions, y compris les suites dont certains champs varient. Chaque proposition est vérifiée par le modèle. Le moteur conserve uniquement le préfixe confirmé. Aucun token rejeté ne compte dans le débit. `--batch 1` désactive le regroupement et les propositions.
-- Les différences de calcul peuvent modifier le choix glouton puis toute la suite. Ces mesures n’établissent ni une équivalence numérique générale ni la qualité du texte. Les gains mesurés sur une suite répétitive ne représentent pas ceux d’un dialogue.
+| Modèle | Pilote | Premier token (ms) | Requête entière (ms) |
+| --- | --- | ---: | ---: |
+| Qwen2.5 1,5B | CUDA | 8,9 / 29,4 / 8,1 | 535,7 / 538,5 / 444,4 |
+| Qwen3 0,6B | CUDA | 6,2 / 15,4 / 5,0 | 361,4 / 351,8 / 294,0 |
+| Qwen3.5 0,8B | CUDA | 14,5 / 16,1 / 7,7 | 397,3 / 323,3 / 280,7 |
+| Qwen2.5 1,5B | Vulkan | 13,2 / 34,4 / 17,9 | 599,1 / 568,8 / 455,5 |
+| Qwen3 0,6B | Vulkan | 8,2 / 18,6 / 8,6 | 457,1 / 334,7 / 263,9 |
+| Qwen3.5 0,8B | Vulkan | 23,4 / 18,3 / 13,6 | 498,8 / 330,2 / 310,6 |
+
+Sur le dialogue, le premier token peut arriver plus tard que dans llama.cpp. C’est le cas de Qwen3 et de Qwen2.5 sur Vulkan. Le gain de décodage compense ce délai sur les 128 tokens mesurés. Pour des réponses très courtes, la latence du prompt peut peser davantage.
 
 ## Protocole
 
-Linux x86-64, i9-9900K, RTX 2080 SUPER 8 Gio, pilote NVIDIA 620.85.02, Blood 0.0.26, Clang 22 et CUDA 13.5 avec cible `sm_75`. Les [sources et empreintes des trois modèles et des deux serveurs officiels](LLAMA-BENCHMARKS.md#données-et-reproduction) sont les mêmes que pour le test précédent. La version 0.4 est remesurée ici. Le bureau reste actif. Les horloges et la charge varient, ce qui limite l’interprétation des petits écarts.
+- Linux x86-64, Core i9-9900K, RTX 2080 SUPER 8 Gio, pilote NVIDIA 620.85.02, Blood 0.0.26, Clang 22.1.8, glslc 2026.4 et CUDA 13.5.37 avec cible `sm_75`. Le bureau reste actif. Les fréquences et la charge peuvent varier. Deux compilations de contrôle avec `nvcc -O3 -use_fast_math` et les compilateurs hôtes GCC 15.3 et 16.2.1 ont produit le même fichier CUDA, octet pour octet.
+- Les deux versions officielles de [llama.cpp b13810](https://github.com/ggml-org/llama.cpp/releases/tag/b13810) correspondent à la [révision 2bbde6cd1](https://github.com/ggml-org/llama.cpp/tree/2bbde6cd123cb9e344cb7fe4f58746c7f28a204d). Les [sources et empreintes des trois modèles et des deux distributions](LLAMA-BENCHMARKS.md#données-et-reproduction) restent celles du protocole initial. Le témoin Blood est la [révision b1b8dc3](https://github.com/mickaelfree/colibri-blood/tree/b1b8dc3195a0a69005a119655ad24ba4e73c6d15).
+- Un seul serveur occupe le GPU à la fois. Pour chaque paire modèle/pilote, le premier bloc enchaîne llama.cpp, Blood 0.5 et Blood 0.6. Le deuxième inverse l’ordre des moteurs et des entrées. Chaque bloc exclut une chauffe par entrée et conserve 5 répétitions. Chaque série contient donc 540 mesures.
+- `llama-server` utilise `-np 1 -t 8 -ngl all --no-cache-prompt` et `CUDA0` ou `Vulkan0`. Le [pilote du test](tools/llama_benchmark.py) vérifie que toutes les couches sont sur le GPU et que Blood utilise le graphe résident avec `--graph on`. Chaque requête repart d’un contexte vide de capacité 4 096 avec exactement les [mêmes identifiants d’entrée](tools/refs).
+- `POST /completion` fixe `temperature=0`, `top_k=1`, `cache_prompt=false`, `ignore_eos=true`, `n_predict=128`, `return_tokens=true` et `stream=false`. Le lanceur refuse une réutilisation de cache, une longueur inattendue ou une sortie instable, y compris pendant la chauffe.
+- Le premier token vient du traitement du prompt. Le débit suit le [calcul de llama.cpp](https://github.com/ggml-org/llama.cpp/blob/2bbde6cd123cb9e344cb7fe4f58746c7f28a204d/tools/server/server-common.h#L519-L540), soit `127000 / predicted_ms`. Le contrôle de vitesse exige que la médiane de Blood 0.6 atteigne ou dépasse chacune des deux autres dans chaque cas. Cette condition porte sur le décodage, sans marge de tolérance. Elle ne s’applique ni au chargement à froid ni au délai du premier token.
 
-Un seul serveur de test occupe le GPU à la fois. Pour chaque couple modèle et pilote, le premier bloc enchaîne llama.cpp, Blood 0.4 et Blood 0.5. Le second inverse à la fois cet ordre et celui des prompts. Chaque bloc comporte une chauffe exclue puis trois essais par entrée et moteur. Le chargement est exclu. Les journaux du serveur sont contrôlés pour confirmer que toutes les couches de llama.cpp sont déportées, et que le graphe résident de Blood est actif.
+## Vérification de tous les logits
 
-Les serveurs utilisent un contexte de 4 096 et les mêmes [identifiants d’entrée](tools/refs). llama.cpp reçoit `-np 1 -t 8 -ngl all --no-cache-prompt` et `--device CUDA0` ou `--device Vulkan0`. Blood reçoit `--graph on --batch 4`. Les appels locaux à `/completion` imposent `temperature=0`, `top_k=1`, `cache_prompt=false`, `ignore_eos=true`, `return_tokens=true`, `stream=false` et `n_predict=128`. Chaque requête repart d’un contexte vide. La première prédiction est comptée dans `prompt_ms`, hors tokenisation. Le débit vaut `127000 / predicted_ms`. La durée de la requête est mesurée par le client local jusqu’à la lecture de la réponse HTTP.
+Le [contrôle des scores](tools/kernel_scores.py) compile deux programmes Blood distincts hors chronométrage. La [sonde de référence](tools/reference/main.blood.in) charge les bibliothèques authentifiées de la distribution officielle. La [sonde du moteur](tools/kernel-scores.blood.in) lit la ligne des scores avant chaque choix. Les deux génèrent librement à partir du prompt. Le vérificateur compare leurs identifiants au serveur officiel et leurs empreintes SHA-256 calculées sur tous les octets FP32, dans l’ordre des positions puis du vocabulaire. Il conserve les empreintes, les dimensions et les identifiants. Le moteur distribué fonctionne indépendamment de libllama et de GGML.
 
-## Reproduire les mesures
+Un second corpus de [600 générations hors chronométrage](tools/kernel_contexts.py) couvre 93 longueurs d’entrée entre 1 et 4 064 tokens, six textes avec 128 tokens générés et une demande courte avec 16 tokens, pour chaque modèle et chaque pilote. Les longueurs contrôlées emploient des préfixes d’un passage répété, suivis de 32 tokens générés. Elles couvrent notamment les seuils de 256, 512 et 2 048 positions ainsi que la fin du contexte. Les deux modes ont reproduit les 22 560 tokens et les 4 152 483 840 scores par mode. Pour 61 des 300 combinaisons de modèle et d’entrée, les deux pilotes de référence produisent des suites différentes.
 
-[324 mesures brutes](tools/kernel-0.5.csv) · [Tokens par empreinte SHA-256](tools/kernel-0.5.tokens.json) · [Comparateur](tools/kernel_benchmark.py) · [Vérification](tools/kernel_replay.py)
+Les 45 variantes CUDA ont été compilées et leurs symboles vérifiés pour les 13 cibles de ce compilateur (`sm_75`, `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89`, `sm_90`, `sm_100`, `sm_110`, `sm_103`, `sm_120`, `sm_121`, `sm_107`). Seule la cible `sm_75` a été exécutée. Les 72 modules SPIR-V ont passé `spirv-val`. Les contrôles CUDA de mémoire et d’initialisation et les couches de validation Vulkan ont été utilisés sur des requêtes distinctes du chronométrage.
 
-Depuis la racine du dépôt, la première commande contrôle les empreintes des sorties, les préfixes et les débits sans GPU. La deuxième rejoue les dix-huit cas avec les GGUF locaux et les références enregistrées. L’option `--require-match` renvoie le code 1 si au moins un token diffère de llama.cpp. Sur les résultats joints, ce contrôle strict échoue dans les quatre cas signalés.
+Ces observations concernent ces fichiers, cette carte, cette version des pilotes et ce décodage glouton à longueur imposée. Elles ne garantissent pas la parité sur d’autres GPU, les autres quantifications, le chemin général, le CPU ou un tirage aléatoire. Le projet couvre une partie des fonctionnalités de [llama.cpp](LLAMA.md#couverture-et-limites).
+
+## Données et reproduction
+
+| Contrôle | Mesures | Identifiants | Empreintes des scores |
+| --- | --- | --- | --- |
+| Mode par défaut | [CSV](tools/kernel-0.6.csv) | [JSON](tools/kernel-0.6.tokens.json) | [CSV commun aux deux modes](tools/kernel-0.6.scores.csv) |
+| Un token à la fois | [CSV](tools/kernel-0.6-single.csv) | [JSON](tools/kernel-0.6-single.tokens.json) | [CSV commun aux deux modes](tools/kernel-0.6.scores.csv) |
+| Contextes supplémentaires | Hors chronométrage | [JSON](tools/kernel-0.6.contexts.json) | [CSV](tools/kernel-0.6.contexts.scores.csv) |
+
+Pour vérifier les archives hors ligne depuis la racine du dépôt, Python 3 suffit.
 
 ```sh
-python3 blood/tools/kernel_replay.py
-python3 blood/tools/kernel_replay.py --blood ./dist-blood/llama-blood \
-  --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --require-match
+python3 blood/tools/test_kernel_audit.py
+python3 blood/tools/kernel_replay.py --require-full --require-match --require-speed --show-speed
+python3 blood/tools/kernel_replay.py --csv blood/tools/kernel-0.6-single.csv --require-full --require-match --require-speed --show-speed
+python3 blood/tools/kernel_scores.py
+python3 blood/tools/kernel_scores.py --contexts blood/tools/kernel-0.6.contexts.json
 ```
 
-Pour refaire les mesures, définis les chemins vers les deux binaires `llama-server`, l’exécutable `llama-blood` 0.4 avec ses propres programmes GPU et les trois modèles. Le comparateur écrit aussi une référence JSON pour chaque combinaison.
+Pour exécuter les modèles, définis `Q3`, `Q35` et `Q25` avec les chemins absolus des trois GGUF. Définis `LLAMA_CUDA` et `LLAMA_VULKAN` avec les deux chemins de `llama-server`, chacun à côté de ses bibliothèques d’origine. La capture des scores demande plusieurs Gio temporaires. Le deuxième bloc de commandes utilise aussi le compilateur Blood.
 
 ```sh
-python3 blood/tools/kernel_benchmark.py --previous "$BLOOD04" --blood ./dist-blood/llama-blood \
-  --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN" \
-  --logs /tmp/kernel-ref --output /tmp/kernel-0.5.csv
-./dist-blood/llama-blood -m "$Q3" --backend cuda --graph on \
-  --verify /tmp/kernel-ref/qwen3-0.6b-q4_k_m-cuda-series.json
+./build-blood.sh cuda vulkan llama
+for batch in 4 1
+do
+  python3 blood/tools/kernel_replay.py --blood ./dist-blood/llama-blood --batch "$batch" \
+    --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --require-full --require-match
+done
+python3 blood/tools/kernel_contexts.py --blood ./dist-blood/llama-blood \
+  --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN"
+```
+
+```sh
+for cases in kernel-0.6.csv kernel-0.6.contexts.json
+do
+  case "$cases" in
+    *.json) option=--contexts ;;
+    *.csv)  option=--csv ;;
+  esac
+  python3 blood/tools/kernel_scores.py "$option" "blood/tools/$cases" --kernels ./dist-blood \
+    --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" \
+    --cuda "$(dirname "$LLAMA_CUDA")" --vulkan "$(dirname "$LLAMA_VULKAN")"
+done
+```
+
+Pour refaire les mesures, compile aussi la version 0.5 dans un dossier séparé et indique le chemin de son exécutable `llama-blood` dans `BLOOD05`. Chaque version doit conserver ses propres fichiers GPU à côté de son exécutable.
+
+```sh
+for batch in 4 1
+do
+  dir="mesures-batch-$batch"
+  mkdir "$dir" || exit 1
+  python3 blood/tools/kernel_benchmark.py --previous "$BLOOD05" --blood ./dist-blood/llama-blood \
+    --logs "$dir" --output "$dir/speed.csv" --batch "$batch" --repeats 5 \
+    --require-match --require-speed --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" \
+    --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN" || exit 1
+done
 ```

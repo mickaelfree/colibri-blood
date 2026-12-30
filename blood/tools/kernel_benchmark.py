@@ -8,7 +8,7 @@ from statistics import median
 
 from llama_benchmark import DEVICES, FIELDS, MODELS, REFS, measure, serve
 
-ENGINES = ("llama.cpp", "blood-0.4", "blood-0.5")
+ENGINES = ("llama.cpp", "blood-0.5", "blood-0.6")
 PROMPTS = ("dialog", "long", "series")
 
 
@@ -27,7 +27,7 @@ def compare(args, model, backend, writer, outputs):
     for block, order in enumerate((ENGINES, ENGINES[::-1])):
         for index, engine in enumerate(order):
             settings = copy.copy(args)
-            settings.blood = args.previous if engine == "blood-0.4" else args.blood
+            settings.blood = args.previous if engine == ENGINES[1] else args.blood
             log = args.logs / f"{tag}-{engine}-{block}.log"
             with serve(settings, getattr(args, model), backend, engine, log) as port:
                 for task in list(prompts)[::1 if block == 0 else -1]:
@@ -50,12 +50,16 @@ def compare(args, model, backend, writer, outputs):
         ref, prev, new = (tokens[task, e] for e in ENGINES)
         record = {"prompt_ids": ids, "full_ids": ids + ref, "ignore_eos": True}
         (args.logs / f"{tag}-{task}.json").write_text(json.dumps(record) + "\n")
-        rates = [round(median(r["decode_tps"] for r in rows if r["engine"] == e and r["prompt"] == task), 1)
-                 for e in ENGINES]
-        print(tag, task, rates, "prefix", prefix(ref, new), "previous", prefix(prev, new), flush=True)
-        if new != prev and new != ref:
-            raise RuntimeError(f"Unverified change in Blood output on {tag} {task}")
-        ok &= new == ref
+        rates = {e: median(r["decode_tps"] for r in rows if r["engine"] == e and r["prompt"] == task)
+                 for e in ENGINES}
+        print(tag, task, [round(v, 1) for v in rates.values()], "prefix", prefix(ref, new),
+              "previous", prefix(prev, new), flush=True)
+        candidate = rates[ENGINES[-1]]
+        for engine in ENGINES[:-1]:
+            if args.require_speed and candidate < rates[engine]:
+                print(f"{tag} {task} slower than {engine} by {1 - candidate/rates[engine]:.2%}", flush=True)
+                ok = False
+        ok &= new == ref or (not args.require_match and new == prev)
     return ok
 
 
@@ -67,6 +71,8 @@ def main():
     parser.add_argument("--tokens", type=int, default=128)
     parser.add_argument("--batch", type=int, choices=[1, 4], default=4)
     parser.add_argument("--prompts", nargs="+", choices=PROMPTS, default=PROMPTS)
+    parser.add_argument("--require-speed", action="store_true",
+                        help="require the median decode rate to match or exceed both baselines in every case")
     parser.add_argument("--require-match", action="store_true", help="exit 1 for any difference with llama.cpp")
     args = parser.parse_args()
     pairs = [(m, b) for m in MODELS for b in DEVICES if getattr(args, m) and getattr(args, b)]
@@ -82,7 +88,7 @@ def main():
             ok &= compare(args, model, backend, writer, outputs)
             out.flush()
             args.output.with_suffix(".tokens.json").write_text(json.dumps(outputs, sort_keys=True) + "\n")
-    if args.require_match and not ok:
+    if not ok:
         raise SystemExit(1)
 
 

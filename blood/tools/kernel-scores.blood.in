@@ -1,0 +1,82 @@
+namespace colibri
+
+@derive(std.Json)
+priv struct AuditCase { ids: Vec<u64>, steps: u64 }
+
+// Built only in a private test directory. No reference output is passed
+// to this executable. Read back the live row, including accepted drafts,
+// before executing the next launch. Never time a run with this probe.
+priv fn capture_scores(args: Vec<str>)
+    needs { std.sys.Fs, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError, std.json.Bad } {
+    if args.len()!=3 || (args[2]!="1" && args[2]!="4") {
+        fail Problem { message: "expected model backend batch (1 or 4)" }
+    }
+    let raw = std.sys.Fs.read_regular_bounded("requests.json",1048576)?
+    let cases: Vec<AuditCase> = std.json.Cursor.new(raw).decode()?
+    let g = gg_open(args[0])?
+    let c = gg_config(g)?
+    c.limit = std.num.min(c.limit,4096)
+    let maps = map_shards(g.paths)?
+    defer unmap(move maps)
+    let device = gpu_open(args[1])?
+    defer gpu_close(device)
+    let files = maps.view_linear()
+    let m = gg_model(move g,files,c,device,2560)?
+    m.tensor = upload_program(m.gg[0],c,files,device)?
+    if !m.tensor { fail Problem { message: "matrix kernels unavailable" } }
+    m.batch = args[2]=="4"
+    m.gg[0].graph = true
+    m.gg[0].sampling.ignore_eos = true
+    let scores = Vec.filled<f32>(c.vocab,0.0)
+    for index in 0..cases.len() {
+        let ids = cases[index].ids
+        let count = cases[index].steps
+        if count>256 { fail Problem { message: "score audit limited to 256 steps" } }
+        check_prompt(c,ids,count,0)?
+        reset(mut m)
+        let raw = std.bytes.Bytes.new()
+        let next = prefill(mut m,files,ids)?
+        let lookup = new_lookup(m.batch,ids)
+        let tokens: Vec<u64> = []
+        let tail = if c.arch=="qwen35" { std.num.min(ids.len(),4) } else { (ids.len()-1)%MICROBATCH+1 }
+        let d = std.hot.box_take<Device>(m.device)
+        let limit = vector_limit(d.cuda,d.vk.stream_k)
+        std.hot.box_put(m.device,move d)
+        let slot = if m.batch && tail<=limit { (tail-1)%4 } else { 0 }
+        for i in 0..count {
+            tokens.push(next)
+            gpu_logits(m.device,slot,mut scores)?
+            for score in scores {
+                if !score.is_finite() { fail Problem { message: "non-finite score at step $i" } }
+                raw.push_u32_le(score.to_bits())
+            }
+            if i+1<count {
+                let pending = lookup.cursor<lookup.ready.len()
+                next = advance(mut m,files,mut lookup,next,count-i-1)?
+                slot = if pending { lookup.cursor } else { 0 }
+            }
+        }
+        std.sys.Fs.write("scores-$index.f32",std.bytes.Bytes.into_vec(move raw))?
+        std.sys.Stdio.write_out("${std.json.encode(tokens)}\n")?
+    }
+}
+
+pub fn score_main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env, Gpu, std.tasks.Tasks } {
+    try {
+        capture_scores(std.os.args())?
+        0
+    } catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("Score audit failed for $message")
+            1
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("$path ${kind.message()}")
+            1
+        },
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("Invalid JSON at byte $at, expected $expected")
+            2
+        }
+    }
+}

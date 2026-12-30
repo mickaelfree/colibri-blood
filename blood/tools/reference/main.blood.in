@@ -1,0 +1,181 @@
+namespace reference
+
+// Standalone reference probe. The runner checks the Linux x86-64 b13810
+// library hash before building this package. The three records are passed
+// BY VALUE. Do not mix with other versions of the llama.h ABI.
+@repr(C)
+priv struct ModelParams {
+    devices: u64, overrides: u64, gpu_layers: i32, split_mode: i32, load_mode: i32,
+    lazy_mode: i32, main_gpu: i32, tensor_split: u64, progress: u64, progress_arg: u64,
+    kv_overrides: u64, vocab_only: u8, check: u8, extra: u8, no_host: u8, no_alloc: u8, mtp: u8
+}
+
+@repr(C)
+priv struct ContextParams {
+    ctx: u32, batch: u32, ubatch: u32, sequences: u32, recurrent: u32,
+    outputs: u32, per_seq: u32, threads: i32, prompt_threads: i32,
+    kind: i32, rope: i32, pooling: i32, attention: i32, flash: i32,
+    base: f32, scale: f32, ext: f32, factor: f32, fast: f32, slow: f32, original: u32,
+    callback: u64, user: u64, key: i32, value: i32, activation: i32,
+    cache: u64, share: f32, host_cache: u64, offload_dir: u64, cancel: u64, cancel_arg: u64,
+    embeddings: u8, offload_kqv: u8, no_perf: u8, op_offload: u8, swa: u8, unified: u8,
+    samplers: u64, n_samplers: u64, other: u64
+}
+
+@repr(C) @derive(Copy)
+priv struct Batch {
+    count: i32, tokens: u64, embd: u64, pos: u64, counts: u64, sequences: u64, logits: u64
+}
+
+extern service Ref {
+    fn load(path: std.ffi.CStr) = "ggml_backend_load_all_from_path"
+    fn find(name: std.ffi.CStr) -> u64 = "ggml_backend_dev_by_name"
+    fn init() = "llama_backend_init"
+    fn finish() = "llama_backend_free"
+    fn model_params() -> ModelParams = "llama_model_default_params"
+    fn ctx_params() -> ContextParams = "llama_context_default_params"
+    fn open(path: std.ffi.CStr, move params: ModelParams) -> u64 = "llama_model_load_from_file"
+    fn close(model: u64) = "llama_model_free"
+    fn vocab(model: u64) -> u64 = "llama_model_get_vocab"
+    fn size(vocab: u64) -> i32 = "llama_vocab_n_tokens"
+    fn end_token(vocab: u64, token: i32) -> u8 = "llama_vocab_is_eog"
+    fn context(model: u64, move params: ContextParams) -> u64 = "llama_init_from_model"
+    fn memory(ctx: u64) -> u64 = "llama_get_memory"
+    fn clear(memory: u64, data: u8) = "llama_memory_clear"
+    fn destroy(ctx: u64) = "llama_free"
+    fn batch(@ptr ids: [i32], n: i32) -> Batch = "llama_batch_get_one"
+    fn decode(ctx: u64, move batch: Batch) -> i32 = "llama_decode"
+    fn scores(ctx: u64, i: i32) -> u64 = "llama_get_logits_ith"
+    fn alloc(n: u64) -> u64 = "malloc"
+    fn release(ptr: u64) = "free"
+    fn devices(ptr: u64, @ptr data: [u64], bytes: u64) -> u64 = "memcpy"
+    fn read(@ptr mut dst: [f32], ptr: u64, bytes: u64) -> u64 = "memcpy"
+}
+
+@derive(std.Json)
+priv struct AuditCase { ids: Vec<i32>, steps: u64 }
+
+priv struct Error { message: str }
+priv fn keep(_ids: [i32]) {}
+
+priv fn evaluate(ctx: u64, ids: [i32]) needs { Ref } fails { Error } {
+    defer keep(ids)
+    let input = Ref.batch(ids,ids.len().to_i32())
+    if Ref.decode(ctx,move input)!=0 { fail Error { message: "llama_decode failed" } }
+}
+
+priv fn run(args: Vec<str>) needs { Ref, std.sys.Fs, std.sys.Stdio }
+    fails { Error, std.json.Bad, std.sys.IoError } {
+    if args.len()!=4 { fail Error { message: "expected library-dir device gguf tail" } }
+    let tail = std.num.parse_u64(args[3]) ?? 0
+    let raw = std.sys.Fs.read_regular_bounded("requests.json",1048576)?
+    let cases: Vec<AuditCase> = std.json.Cursor.new(raw).decode()?
+    provide { std.mem.Arena } {
+        Ref.load(std.ffi.CStr.from_str(args[0]) ?? fail Error { message: "invalid directory" })
+    }
+    Ref.init()
+    defer Ref.finish()
+    let dev = provide { std.mem.Arena } {
+        Ref.find(std.ffi.CStr.from_str(args[1]) ?? fail Error { message: "invalid device" })
+    }
+    if dev==0 { fail Error { message: "device unavailable" } }
+    let devices = Ref.alloc(16)
+    if devices==0 { fail Error { message: "allocation failure" } }
+    defer Ref.release(devices)
+    let _ = Ref.devices(devices,[dev,0],16)
+    let mp = Ref.model_params()
+    mp.devices = devices
+    mp.gpu_layers = 999
+    let model = provide { std.mem.Arena } {
+        Ref.open(std.ffi.CStr.from_str(args[2]) ?? fail Error { message: "invalid model path" },move mp)
+    }
+    if model==0 { fail Error { message: "model load failed" } }
+    defer Ref.close(model)
+    let vocab = Ref.vocab(model)
+    let size = Ref.size(vocab)
+    if size<=0 || size>1048576 { fail Error { message: "invalid vocabulary" } }
+    let cp = Ref.ctx_params()
+    cp.ctx = 4096
+    cp.batch = 2048
+    cp.ubatch = 512
+    cp.threads = 8
+    cp.prompt_threads = 8
+    cp.unified = 0
+    cp.flash = -1
+    let ctx = Ref.context(model,move cp)
+    if ctx==0 { fail Error { message: "context creation failed" } }
+    defer Ref.destroy(ctx)
+    let scores = Vec.filled<f32>(size.to_u64(),0.0)
+    let memory = Ref.memory(ctx)
+    if memory==0 { fail Error { message: "model has no memory" } }
+    for index in 0..cases.len() {
+        let ids = cases[index].ids
+        let count = cases[index].steps
+        if count==0 || count>256 || ids.is_empty() || ids.len()+count>4096 {
+            fail Error { message: "invalid input length" }
+        }
+        Ref.clear(memory,1)
+        for id in ids {
+            if id<0 || id>=size { fail Error { message: "invalid token" } }
+        }
+        let raw = std.bytes.Bytes.new()
+        let output: Vec<i32> = []
+        // Mirror the server's 2048-token request batches and checkpoint
+        // offsets (4 + n_ubatch, 4) for recurrent contexts. The library
+        // independently subdivides each call into physical microbatches.
+        let start: u64 = 0
+        while start<ids.len() {
+            let end = std.num.min(ids.len(),start+2048)
+            if tail!=0 {
+                for gap in [tail+512,tail] {
+                    if start+gap<ids.len() { end=std.num.min(end,ids.len()-gap) }
+                }
+            }
+            evaluate(ctx,ids[start..end])?
+            start=end
+        }
+        for i in 0..count {
+            let ptr = Ref.scores(ctx,-1)
+            if ptr==0 { fail Error { message: "missing logits" } }
+            let _ = Ref.read(mut scores,ptr,4*size.to_u64())
+            let best: i32 = -1
+            for j in 0..scores.len() {
+                let score = scores[j]
+                if !score.is_finite() { fail Error { message: "non-finite score at step $i" } }
+                raw.push_u32_le(score.to_bits())
+                if (best<0 || score>scores[best.to_u64()]) && Ref.end_token(vocab,j.to_i32())==0 {
+                    best = j.to_i32()
+                }
+            }
+            if best<0 { fail Error { message: "no valid token" } }
+            output.push(best)
+            if i+1<count { evaluate(ctx,[best])? }
+        }
+        std.sys.Fs.write("scores-$index.f32",std.bytes.Bytes.into_vec(move raw))?
+        std.sys.Stdio.write_out("${std.json.encode(output)}\n")?
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.Unsafe } {
+        provide { Ref } {
+            try {
+                run(std.os.args())?
+                0
+            } catch {
+                Error { message } => {
+                    std.sys.Stdio.eprintln("Reference failed for $message")
+                    1
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("$path ${kind.message()}")
+                    1
+                },
+                std.json.Bad { at, expected, .. } => {
+                    std.sys.Stdio.eprintln("Invalid JSON at byte $at, expected $expected")
+                    2
+                }
+            }
+        }
+    }
+}

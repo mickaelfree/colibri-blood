@@ -1,0 +1,7 @@
+namespace colibri.audit
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    provide { std.Unsafe } {
+        provide { colibri.Gpu, std.tasks.PoolTasks } { colibri.score_main() }
+    }
+}
