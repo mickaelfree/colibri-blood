@@ -2,9 +2,9 @@
 
 `llama-blood` est une première réimplémentation en Blood d’un sous-ensemble des outils de [llama.cpp](https://github.com/ggml-org/llama.cpp). Son [point d’entrée](llama_main.blood) et son [analyseur d’options](llama.blood) compilent dans un exécutable autonome. Il partage avec Colibri le lecteur GGUF, les tokenizers, le moteur d’inférence, l’échantillonnage et les pilotes facultatifs. Il n’exécute aucun binaire externe et ne dépend ni de libllama ni de libggml.
 
-En version 0.4, la [gestion des tampons](driver.blood), les transferts, la préparation des graphes et leur exécution passent par Blood. Les programmes sur la carte sont compilés à partir de CUDA C++ et GLSL. Pour Qwen2.5 dense, le plan choisit un calcul qui ajoute les biais Q, K et V avant la rotation des positions et l’écriture du cache. Les modèles incompatibles avec le graphe passent aux projections séparées en mode automatique.
+En version 0.5, la [gestion des tampons](driver.blood), les transferts, la préparation des graphes et leur exécution passent par Blood. Les [kernels de calcul](../blood-gpu/README.md) sont écrits en Blood et traduits en CUDA C++ ou GLSL avant compilation. Pour Qwen2.5 dense, le plan choisit un calcul qui ajoute les biais Q, K et V avant la rotation des positions et l’écriture du cache. Les modèles incompatibles avec le graphe passent aux projections séparées en mode automatique.
 
-[Comparaison avec llama.cpp sur trois Qwen en CUDA et Vulkan](LLAMA-BENCHMARKS.md)
+[Comparaison avec llama.cpp sur trois Qwen en CUDA et Vulkan](KERNEL-BENCHMARKS.md)
 
 ## Essai sous Linux
 
@@ -35,6 +35,14 @@ La commande `--bench` exécute une passe de chauffe, puis cinq mesures par défa
 ```
 
 Chaque ligne JSON indique le moteur, le graphe actif, la taille du lot, les tokens produits et les durées. `prompt_ms` mesure le temps jusqu’au premier token à partir d’une entrée déjà tokenisée. `predicted_per_second` mesure les tokens suivants par seconde. Le chargement, la chauffe et l’impression du JSON sont exclus. Ajoute `--batch 1` pour désactiver la prédiction de suites déjà vues et le traitement de quatre tokens à la fois.
+
+## Vérifier les tokens
+
+```sh
+./llama-blood -m "$m" --verify reference.json --backend cuda --graph on
+```
+
+Le fichier contient `prompt_ids` et `full_ids` (entrée suivie de la continuation). Le champ facultatif `ignore_eos` active la suppression des tokens de fin, comme pour les mesures à longueur fixe. La commande exécute le modèle sur les seuls identifiants d’entrée. Elle compare ensuite la continuation à la référence et signale la position du premier écart en partant de 1. Le code de sortie vaut 0 pour une égalité complète, 1 pour une différence ou 2 en cas d’erreur. Le [comparateur](tools/kernel_benchmark.py) écrit des fichiers de référence à partir des réponses du serveur officiel.
 
 ## Serveur local
 

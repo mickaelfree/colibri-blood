@@ -1,0 +1,174 @@
+namespace kernels
+
+// Reorder one GGML block per warp. Each lane owns two contiguous groups
+// of four weights. The layouts occupy 40, 48 or 56 words per block.
+// Preserve the GGUF half and integer factors instead of storing sixteen
+// expanded floats. Eight words suffice in all formats. In Q6 each word
+// holds one half and two signed bytes. In Q4/Q5, four words pair groups
+// g and g+4 and the other four replicate the two half factors for alignment.
+pub fn pack(p: Op, t: Thread, mut w: [u32]) needs { Warp } {
+    let row: u32 = t.group*4+t.warp
+    if row >= p.d {
+        return
+    }
+    let lane: u32 = t.lane
+    let dtype: u32 = p.c
+    let stride: u32 = pick(dtype==12,144,pick(dtype==13,176,210))
+    let src: u32 = p.a*4+row*stride
+    let dst: u32 = p.b+row*pick(dtype==12,40,pick(dtype==13,48,56))
+    let low: u32 = 0
+    let high: u32 = 0
+    for j in 0..8u32 {
+        let span: u32 = pick(dtype==14,8,16)
+        let loc: u32 = lane*4
+        let i: u32 = loc+(loc/span+j/4)*span+j%4
+        let g: u32 = i>>5
+        let l: u32 = i&31
+        let lo: u32 = 0
+        if dtype == 14 {
+            lo = Warp.byte_at(w,src+g/4*64+g%2*32+l)
+            lo = (lo>>(g/2%2*4))&15
+            let hi: u32 = (Warp.byte_at(w,src+128+g/4*32+l)>>(g%4*2))&3
+            high |= hi<<(2*j)
+        } else {
+            lo = (Warp.byte_at(w,src+stride-128+g/2*32+l)>>(g%2*4))&15
+            if dtype == 13 {
+                high |= ((Warp.byte_at(w,src+16+l)>>g)&1)<<j
+            }
+        }
+        low |= lo<<(j*4)
+    }
+    w[dst+lane] = low
+    if dtype == 14 {
+        high <<= ((lane&1)*16)
+        high |= Warp.shuffle(high,1)
+        if (lane&1) == 0 {
+            w[dst+32+lane/2] = high
+        }
+        if lane < 8 {
+            let lo: u32 = Warp.byte_at(w,src+192+2*lane)
+            let hi: u32 = Warp.byte_at(w,src+193+2*lane)
+            let code: u32 = Warp.byte_at(w,src+208)|(Warp.byte_at(w,src+209)<<8)
+            w[dst+48+lane] = code|(lo<<16)|(hi<<24)
+        }
+    } else {
+        if dtype == 13 {
+            high <<= ((lane&3)*8)
+            high |= Warp.shuffle(high,1)
+            high |= Warp.shuffle(high,2)
+            if (lane&3) == 0 {
+                w[dst+32+lane/4] = high
+            }
+        }
+        if lane < 4 {
+            let a: u32 = Warp.byte_at(w,src+4+lane)
+            let b: u32 = Warp.byte_at(w,src+8+lane)
+            let c: u32 = Warp.byte_at(w,src+12+lane)
+            let scale: u32 = (c&15)|((a>>6)<<4)
+            let bias: u32 = (c>>4)|((b>>6)<<4)
+            let at: u32 = dst+pick(dtype==12,32,40)
+            w[at+lane] = (a&63)|((b&63)<<8)|(scale<<16)|(bias<<24)
+            w[at+4+lane] = w[src/4]
+        }
+    }
+}
+
+pub fn dense(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp } {
+    let slot: u32 = t.group & p.m
+    let group: u32 = t.group >> (p.m&2)
+    let off: u32 = slot*p.n
+    let row: u32 = group*4+t.warp
+    if row >= p.e {
+        return
+    }
+    let base: u32 = p.a+row*p.d
+    let sum: f32 = 0.0
+    let i: u32 = t.lane
+    while i < p.d {
+        sum = Warp.madd(bits(w[base+i]),v[off+p.b+i],sum)
+        i += 32
+    }
+    sum = Warp.sum(sum)
+    if t.lane == 0 {
+        v[off+p.c+row] = sum
+    }
+}
+
+// One warp shares each activation vector across adjacent output rows.
+// A four-token step decodes the weights once for all four inputs.
+pub fn packed(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp } {
+    let rows: u32 = pick(t.kind>=15,4,2)
+    let batch: u32 = pick(t.kind>=15,4,1)
+    let row: u32 = (t.group*4+t.warp)*rows
+    if row >= p.e {
+        return
+    }
+    let lane: u32 = t.lane
+    let q6: bool = t.kind==14 || t.kind==17
+    let q5: bool = t.kind==13 || t.kind==16
+    let words: u32 = pick(q6,56,pick(q5,48,40))
+    let stride: u32 = p.d/256*words
+    let start: u32 = p.a+row*stride
+    let sum: [f32;16] = [0.0;16]
+    let acc: [f32;16] = [0.0;16]
+    let i: u32 = 0
+    while i < p.d {
+        let wt: [f32;32] = [0.0;32]
+        for z in 0..rows {
+            let base: u32 = start+z*stride
+            let low: u32 = w[base+lane]
+            let high: u32 = 0
+            let scale: f32 = 0.0
+            let bias: f32 = 0.0
+            if q6 {
+                high = w[base+32+lane/2]>>((lane&1)*16)
+                let data: u32 = w[base+48+lane/4]
+                scale = Warp.half(data)*signed_byte((data>>(16+(lane&2)*4))&255)
+                bias = 32.0*scale
+            } else {
+                if q5 {
+                    high = w[base+32+lane/4]>>((lane&3)*8)
+                }
+                let data: u32 = w[base+words-8+lane/4%4]>>(lane&16)
+                let pair: u32 = w[base+words-4+lane/4%4]
+                scale = Warp.half(pair)*fp(data&255)
+                bias = Warp.half(pair>>16)*fp((data>>8)&255)
+            }
+            for j in 0..8u32 {
+                let q: u32 = (low>>(4*j))&15
+                if q5 {
+                    q |= ((high>>j)&1)<<4
+                }
+                if q6 {
+                    q |= ((high>>(2*j))&3)<<4
+                }
+                wt[z*8+j] = Warp.madd(scale,fp(q),-bias)
+            }
+        }
+        for r in 0..batch {
+            let span: u32 = pick(q6,8,16)
+            let ix: u32 = p.b+r*p.n+i+lane*4+(lane*4/span)*span
+            let a: Quad = Warp.quad(v,ix)
+            let b: Quad = Warp.quad(v,ix+span)
+            let xx: [f32;8] = [a.x,a.y,a.z,a.w,b.x,b.y,b.z,b.w]
+            for j in 0..8u32 {
+                for z in 0..rows {
+                    let k: u32 = z*batch+r
+                    if (j&1) == 0 {
+                        sum[k] = Warp.madd(wt[8*z+j],xx[j],sum[k])
+                    } else {
+                        acc[k] = Warp.madd(wt[8*z+j],xx[j],acc[k])
+                    }
+                }
+            }
+        }
+        i += 256
+        start += words
+    }
+    for r in 0..rows*batch {
+        let value: f32 = Warp.sum(sum[r]+acc[r])
+        if lane == 0 {
+            v[(r%batch)*p.n+p.c+row+r/batch] = value
+        }
+    }
+}

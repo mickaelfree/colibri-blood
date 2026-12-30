@@ -1,6 +1,6 @@
 # Colibri Blood
 
-Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.4 pilote CUDA et Vulkan directement en Blood, accélère Qwen2.5 dense et ajoute une commande de mesure à [llama-blood](blood/LLAMA.md). Les kernels GPU utilisent CUDA C++ et GLSL. Consulte les [résultats face à llama.cpp](blood/LLAMA-BENCHMARKS.md), les [modèles pris en charge](blood/README.md), les [mesures précédentes face à Colibri C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
+Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.5 porte les [kernels GPU](blood-gpu/README.md) dans un sous-ensemble de Blood. Un générateur spécialisé émet du CUDA C++ et du GLSL pour les compilateurs GPU. [Llama Blood](blood/LLAMA.md) permet de vérifier chaque token face à une référence. Consulte les [débits et les écarts restants](blood/KERNEL-BENCHMARKS.md), les [modèles pris en charge](blood/README.md) et le [guide du bureau](blood-desktop/README.md).
 
 Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet exemple inclut GTK 4, CUDA et Vulkan.
 

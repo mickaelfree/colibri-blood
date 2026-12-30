@@ -1,8 +1,8 @@
 """Check real-weight Qwen and Llama graphs, rejection, reset and fallback."""
 import argparse
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
 
 REFS = Path(__file__).parent / "refs"
 
@@ -10,7 +10,7 @@ REFS = Path(__file__).parent / "refs"
 def invoke(binary, model, ids, n, device, *options, fail=False):
     cmd = [binary, "ids", model, json.dumps(ids), "--tokens", str(n),
            "--backend", device, "--stats", *options]
-    proc = subprocess.run(cmd, text=True, capture_output=True, timeout=180)
+    proc = subprocess.run(cmd, text=True, capture_output=True, check=False, timeout=180)
     if fail:
         assert proc.returncode == 2 and "budget" in proc.stderr, proc.stderr
         return
@@ -35,6 +35,17 @@ def test(binary, model, ref, devices):
         invoke(binary, model, ids, 1, device, *graph, "--gpu-mib", "1", fail=True)
         assert invoke(binary, model, ids, 1, device, "--gpu-mib", "1") == target[:1]
         if ref.startswith("qwen"):
+            # A partial prefill must commit only the real rows, including
+            # when the next step reuses a recurrent state in the ring.
+            for length in (2, 3):
+                short = ids[:length]
+                single = invoke(binary, model, short, 5, device, *graph, "--batch", "1")
+                padded = invoke(binary, model, short, 5, device, *graph, "--batch", "4")
+                assert single == padded, (device, length, "partial prefill diverged")
+                # A two-token tail at limit 3 cannot fit a padded group.
+                tight = invoke(binary, model, short, 1, device, *graph, "--batch", "4",
+                               "--ctx-size", str(length+1))
+                assert single[:1] == tight, (device, length, "context boundary diverged")
             for name in ("series", "long", "dialog"):
                 doc = json.loads((REFS / f"{ref}-{name}.json").read_text())
                 prompt = doc["prompt_ids"]

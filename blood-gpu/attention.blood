@@ -1,0 +1,189 @@
+namespace kernels
+
+// p.m is the last batch slot, either 0 or 3. Every slot has its own
+// residual stream. The attention and recurrent histories are shared.
+pub fn norm(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let off: u32 = (t.group&p.m)*p.n
+    let norm2: f32 = 0.0
+    if p.e == 1024 {
+        let data: [f32;8] = [0.0;8]
+        let weights: [f32;8] = [0.0;8]
+        for j in 0..8u32 {
+            let at: u32 = t.tid+128*j
+            weights[j] = bits(w[p.d+at])
+            let x: f32 = v[off+p.a+at]
+            if p.b != 0 {
+                x += v[off+p.b+at]
+                v[off+p.a+at] = x
+            }
+            data[j] = x
+            norm2 = Warp.madd(x,x,norm2)
+        }
+        norm2 = block_sum(mut sh,t.warp,t.lane,norm2)
+        let gain: f32 = Warp.rsqrt(norm2/1024.0+bits(p.f))
+        for j in 0..8u32 {
+            v[off+p.c+t.tid+128*j] = data[j]*gain*weights[j]
+        }
+        return
+    }
+    let i: u32 = t.tid
+    while i < p.e {
+        let x: f32 = v[off+p.a+i]
+        if p.b != 0 {
+            x += v[off+p.b+i]
+            v[off+p.a+i] = x
+        }
+        norm2 = Warp.madd(x,x,norm2)
+        i += 128
+    }
+    norm2 = block_sum(mut sh,t.warp,t.lane,norm2)
+    let r: f32 = Warp.rsqrt(norm2/fp(p.e)+bits(p.f))
+    i = t.tid
+    while i < p.e {
+        v[off+p.c+i] = v[off+p.a+i]*r*bits(w[p.d+i])
+        i += 128
+    }
+}
+
+pub fn swiglu(p: Op, t: Thread, mut v: [f32]) {
+    let off: u32 = (t.group&p.m)*p.n
+    let group: u32 = t.group>>(p.m&2)
+    let j: u32 = group*128+t.tid
+    let z: f32 = v[off+p.a+j]
+    v[off+p.a+j] = z*sigmoid(z)*v[off+p.b+j]
+}
+
+// Layout 1 interleaves a gate, 2 rotates adjacent pairs. For Qwen2
+// the three additional offsets are Q/K/V biases instead of Q/K norms.
+pub fn rope(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let slot: u32 = t.group&p.m
+    let off: u32 = slot*p.n
+    let group: u32 = t.group>>(p.m&2)
+    let pos: u32 = uint_of(v[0])+slot
+    let key: bool = group>=p.d
+    let head: u32 = group
+    if key {
+        head -= p.d
+    }
+    let width: u32 = p.f
+    let kd: u32 = width*p.e
+    let step: u32 = pick(p.l==1,2,1)*width
+    let start: u32 = off+p.a+pick(key,p.d*step+head*width,head*step)
+    let dst: u32 = pick(key,p.c+2*pos*kd+head*width,off+p.b+head*width)
+    let biased: bool = p.l==3
+    let param: u32 = pick(key,p.i,p.h)
+    let bias: u32 = param+head*width
+    let scale: u32 = pick(biased,0,param)
+    let r: f32 = 1.0
+    if scale != 0 {
+        let norm2: f32 = 0.0
+        let j: u32 = t.tid
+        while j < width {
+            norm2 = Warp.madd(v[start+j],v[start+j],norm2)
+            j += 128
+        }
+        norm2 = block_sum(mut sh,t.warp,t.lane,norm2)
+        r = Warp.rsqrt(norm2/fp(width)+bits(p.k))
+    }
+    let halfw: u32 = p.g/2
+    if t.tid < halfw {
+        let lo: u32 = pick(p.l==2,2*t.tid,t.tid)
+        let hi: u32 = pick(p.l==2,lo+1,lo+halfw)
+        let a: f32 = v[start+lo]*r
+        let b: f32 = v[start+hi]*r
+        if scale != 0 {
+            a *= bits(w[scale+lo])
+            b *= bits(w[scale+hi])
+        }
+        if biased {
+            a += bits(w[bias+lo])
+            b += bits(w[bias+hi])
+        }
+        let angle: f32 = fp(pos)*std.f32.pow(bits(p.j),-fp(t.tid)/fp(halfw))
+        let sn: f32 = std.f32.sin(angle)
+        let cs: f32 = std.f32.cos(angle)
+        v[dst+lo] = a*cs-b*sn
+        v[dst+hi] = a*sn+b*cs
+    }
+    let j: u32 = p.g+t.tid
+    while j < width {
+        let x: f32 = v[start+j]*r
+        if scale != 0 {
+            x *= bits(w[scale+j])
+        }
+        if biased {
+            x += bits(w[bias+j])
+        }
+        v[dst+j] = x
+        j += 128
+    }
+    if key {
+        j = t.tid
+        while j < width {
+            let x: f32 = v[start+kd+j]
+            if biased {
+                x += bits(w[p.k+head*width+j])
+            }
+            v[dst+kd+j] = x
+            j += 128
+        }
+    }
+}
+
+pub fn attend(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let slot: u32 = t.group&p.m
+    let off: u32 = slot*p.n
+    let group: u32 = t.group>>(p.m&2)
+    let pos: u32 = uint_of(v[0])+slot
+    let width: u32 = p.f
+    let kd: u32 = p.e*width
+    let qq: u32 = off+p.a+group*width
+    let kv: u32 = p.b+group/(p.d/p.e)*width
+    let at: u32 = t.warp
+    while at <= pos {
+        let sum: f32 = 0.0
+        let k: u32 = t.lane
+        while k < width {
+            sum = Warp.madd(v[qq+k],v[kv+2*at*kd+k],sum)
+            k += 32
+        }
+        sum = Warp.sum(sum)
+        if t.lane == 0 {
+            sh[4+at] = sum*Warp.rsqrt(fp(width))
+        }
+        at += 4
+    }
+    Warp.sync()
+    let peak: f32 = -3.4028234e38
+    let i: u32 = t.tid
+    while i <= pos {
+        peak = largest(peak,sh[4+i])
+        i += 128
+    }
+    peak = block_max(mut sh,t.warp,t.lane,peak)
+    Warp.sync()
+    let total: f32 = 0.0
+    i = t.tid
+    while i <= pos {
+        let value: f32 = std.f32.exp(sh[4+i]-peak)
+        sh[4+i] = value
+        total += value
+        i += 128
+    }
+    total = block_sum(mut sh,t.warp,t.lane,total)
+    let j: u32 = t.tid
+    while j < width {
+        let sum: f32 = 0.0
+        let k: u32 = 0
+        while k <= pos {
+            sum = Warp.madd(sh[4+k],v[kv+(2*k+1)*kd+j],sum)
+            k += 1
+        }
+        let gain: f32 = 1.0
+        if p.g != 0 {
+            gain = sigmoid(v[off+p.g+(2*group+1)*width+j])
+        }
+        v[off+p.c+group*width+j] = gain*sum/total
+        j += 128
+    }
+}

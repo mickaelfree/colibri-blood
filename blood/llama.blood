@@ -3,13 +3,14 @@ namespace colibri
 // A standalone GGUF frontend. It shares the Blood tensor engine with
 // Colibri and never invokes an external executable or loads libllama.
 priv const LLAMA_HELP: str = """
-llama-blood 0.4  /  local GGUF text generation
+llama-blood 0.5  /  local GGUF text generation
   llama-blood -m model.gguf -p "Once upon a time" -n 64
   llama-blood -m model.gguf -cnv [-p "Question"]
   llama-blood -m model.gguf --server --port 8080
   llama-blood -m model.gguf --tokenize -p "text"
   llama-blood -m model.gguf --detokenize '[1,9038,2501,263,931]'
   llama-blood -m model.gguf --info
+  llama-blood -m model.gguf --verify reference.json --backend cuda
   llama-blood -m model.gguf --bench -p "Once upon a time" -n 128 -r 5
   llama-blood -m model.gguf --bench --prompt-ids '[1,9038,2501,263,931]' -n 128
 
@@ -66,20 +67,20 @@ priv fn llama_run(args: Vec<str>) -> u8
         let flag = args[i]
         i += 1
         if flag == "--bench" || flag == "-cnv" || flag == "--conversation" || flag == "--server" || flag == "--info" ||
-            flag == "--tokenize" || flag == "--detokenize" {
+            flag == "--verify" || flag == "--tokenize" || flag == "--detokenize" {
             if mode != "generate" { fail Problem { message: "choose one mode" } }
             mode = match flag {
                 "--bench" => "bench", "--server" => "serve", "--info" => "info", "--tokenize" => "tokenize",
-                "--detokenize" => "detokenize", _ => "chat"
+                "--verify" => "verify", "--detokenize" => "detokenize", _ => "chat"
             }
-            if mode != "detokenize" { continue }
+            if mode != "detokenize" && mode != "verify" { continue }
         }
         if flag == "--stats" { flags.push(flag.clone()); continue }
         if i == args.len() { fail Problem { message: "missing value for $flag" } }
         let value = args[i]
         i += 1
         if flag == "-m" || flag == "--model" { path = value.clone() }
-        else if flag == "--prompt-ids" || flag == "-p" || flag == "--prompt" || flag == "--detokenize" {
+        else if flag == "--verify" || flag == "--prompt-ids" || flag == "-p" || flag == "--prompt" || flag == "--detokenize" {
             if supplied { fail Problem { message: "duplicate prompt" } }
             numeric_prompt = flag == "--prompt-ids"
             input = value.clone()
@@ -108,7 +109,7 @@ priv fn llama_run(args: Vec<str>) -> u8
         mode = "bench_ids"
     }
     if mode == "chat" && supplied { mode = "ask" }
-    if supplied != (mode == "bench" || mode == "bench_ids" || mode == "generate" || mode == "tokenize" || mode == "detokenize" || mode == "ask") {
+    if supplied != (mode == "verify" || mode == "bench" || mode == "bench_ids" || mode == "generate" || mode == "tokenize" || mode == "detokenize" || mode == "ask") {
         fail Problem { message: "check the prompt for this mode, see --help" }
     }
     let cmd: Vec<str> = [mode, path]

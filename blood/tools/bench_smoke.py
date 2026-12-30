@@ -1,8 +1,9 @@
 """Check the standalone Blood benchmark against the supplied model's GGUF reference."""
 import argparse
 import json
-from pathlib import Path
 import subprocess
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 
 def check(args):
@@ -24,9 +25,19 @@ def check(args):
             assert t["prompt_n"] == len(ids) and t["cache_n"] == 0 and t["prompt_ms"] > 0
             assert t["predicted_n"] == len(target) and t["predicted_ms"] > 0
             assert abs(t["predicted_per_second"] * t["predicted_ms"] - 1000 * (len(target)-1)) < .001
+        verify = [binary, "-m", model, *opts, "--verify"]
+        matched = subprocess.run(verify + [args.reference], capture_output=True, check=False, text=True, timeout=180)
+        assert matched.returncode == 0 and json.loads(matched.stdout) == target, matched
+        assert f"Matching tokens: {len(target)}/{len(target)}" in matched.stderr
+        with TemporaryDirectory() as tmp:
+            changed = Path(tmp) / "changed.json"
+            changed.write_text(json.dumps({**reference, "full_ids": ids + target[:-1] + [target[-1] ^ 1]}))
+            mismatch = subprocess.run(verify + [changed], capture_output=True, check=False, text=True, timeout=180)
+            assert mismatch.returncode == 1 and json.loads(mismatch.stdout) == target, mismatch
+            assert f"First difference at token {len(target)}," in mismatch.stderr
         print(backend, args.reference.stem, "two warm runs matched", flush=True)
     for flags in (["-r", "0"], ["-r", "101"], ["--temp", "0.5"], ["-n", "1"]):
-        res = subprocess.run(cmd + flags, capture_output=True)
+        res = subprocess.run(cmd + flags, capture_output=True, check=False)
         assert res.returncode == 2 and not res.stdout, res
 
 

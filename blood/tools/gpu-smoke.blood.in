@@ -89,6 +89,75 @@ priv fn smoke_packed(device: u64, dtype: u64) needs { Gpu } fails { Problem } {
     }
 }
 
+// Independently check graph kernels 0, 9, 10 and 12..17. Read back
+// every coefficient, not just the winning index. Exercise both halves
+// of the Q6 scale words and the g / g+4 Q4 and Q5 pairs.
+priv fn smoke_record(device: u64, dtype: u64, raw: [u8]) needs { Gpu, std.sys.Fs } fails { Problem } {
+    let d = std.hot.box_take<Device>(device)
+    defer std.hot.box_put(device, move d)
+    // Each slot has a 256-element input, 16 logits and 256 reduction slots.
+    begin_graph(mut d, 16*block_words(dtype), 8+4*528, 256)?
+    put_weight(d, 0, dtype, raw)?
+    let commands: [u32;48] = [
+        dtype.to_u32(),4,0,8,264,256,16,0,0,0,0,0,0,0,0,528,
+        9,128,264,280,16,0,0,0,0,0,0,0,0,0,0,0,
+        10,1,280,0,0,0,0,0,0,0,0,0,0,0,0,0
+    ]
+    record_graph(mut d,commands,1)?
+}
+
+priv fn smoke_resident(backend: str, dtype: u64) needs { Gpu, std.sys.Fs } fails { Problem } {
+    let device = gpu_open(backend)?
+    defer gpu_close(device)
+    let size = gg_bytes(dtype,256)?
+    let raw: Vec<u8> = []
+    for i in 0..(16*size) { raw.push(((i*i*7+i*23+43+i/size*13)%256).to_u8()) }
+    for row in 0..16 {
+        let start = row*size
+        let scale = if dtype == 14 { start+208 } else { start }
+        raw[scale] = (47+row).to_u8()
+        raw[scale+1] = 28
+        if dtype != 14 {
+            raw[start+2] = (51+row).to_u8()
+            raw[start+3] = 32
+        }
+    }
+    let decoded = gg_decode(raw,dtype,4096)?
+    smoke_record(device,dtype,raw)?
+    let scores = Vec.filled<f32>(16,0.0)
+    let single: [u32;1] = [1]
+    let x = Vec.filled<f32>(1024,0.0)
+    gpu_step(device,x[..256],0,true,mut single)?
+    if single[0] != 0 { fail Problem { message: "argmax tie did not choose first index" } }
+    let ids: [u32;4] = [0,0,0,0]
+    for group in 0..64 {
+        for r in 0..4 { x[r*256+group*4+r] = 1.0 }
+        gpu_step(device,x,0,true,mut ids)?
+        for r in 0..4 {
+            let k = group*4+r
+            gpu_logits(device,r,mut scores)?
+            let best: u64 = 0
+            for row in 0..16 {
+                if scores[row] != decoded[row*256+k] {
+                    fail Problem { message: "resident type $dtype row $row index $k" }
+                }
+                if scores[row] > scores[best] { best = row }
+            }
+            if ids[r].to_u64() != best { fail Problem { message: "resident argmax type $dtype column $k" } }
+            x[r*256+k] = 0.0
+        }
+        let index = group*4+3
+        x[index] = 1.0
+        gpu_step(device,x[..256],0,true,mut single)?
+        gpu_logits(device,0,mut scores)?
+        for row in 0..16 {
+            if scores[row] != decoded[row*256+index] { fail Problem { message: "single type $dtype index $index" } }
+        }
+        if single[0] != ids[3] { fail Problem { message: "single and batch disagree" } }
+        x[index] = 0.0
+    }
+}
+
 priv fn smoke_large(device: u64) needs { Gpu } fails { Problem } {
     let rows: u64 = 65537
     let cols: u64 = 2560
@@ -112,6 +181,8 @@ priv fn smoke_large(device: u64) needs { Gpu } fails { Problem } {
 
 priv fn smoke(backend: str, large: bool)
     needs { std.sys.Fs, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem } {
+    for dtype in 12..=14 { smoke_resident(backend,dtype)? }
+    std.sys.Stdio.eprintln("$backend passed resident packing, projections and argmax")
     let device = gpu_open(backend)?
     defer gpu_close(device)
     smoke_dense(device)?

@@ -1,0 +1,147 @@
+namespace kernels
+
+// The convolution needs three past values. An eight-position ring keeps
+// them alive even if three of the four proposed tokens are rejected.
+pub fn convolve(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let pos: u32 = uint_of(v[0])
+    let i: u32 = t.group*128+t.tid
+    let r: u32 = 0
+    while r <= p.m {
+        let at: u32 = p.a+i+r*p.n
+        let now: u32 = pos+r
+        let x: f32 = v[at]
+        let y: f32 = 0.0
+        v[p.c+now%8*p.d+i] = x
+        for j in 0..4u32 {
+            let value: f32 = 0.0
+            if j == 3 {
+                value = x
+            } else if now >= 3-j {
+                value = v[p.c+(now+5+j)%8*p.d+i]
+            }
+            y = Warp.madd(value,bits(w[p.b+4*i+j]),y)
+        }
+        y *= sigmoid(y)
+        if t.group < 2*p.e {
+            let norm2: f32 = block_sum(mut sh,t.warp,t.lane,y*y)
+            let gain: f32 = 1.0
+            if t.group < p.e {
+                gain = 0.08838834765
+            }
+            y *= Warp.rsqrt(norm2+0.000001)*gain
+            Warp.sync()
+        }
+        v[at] = y
+        r += 1
+    }
+}
+
+// Store one snapshot per accepted prefix. Each warp updates 128 channels.
+pub fn recurrent(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp } {
+    let pos: u32 = uint_of(v[0])
+    let row: u32 = t.group*4+t.warp
+    let h: u32 = row/128
+    let state: u32 = p.f+row*128
+    let span: u32 = p.i*128
+    let old: [f32;4] = [0.0;4]
+    let k: [f32;4] = [0.0;4]
+    if pos > 0 {
+        for j in 0..4u32 {
+            old[j] = v[state+(pos-1)%4*span+t.lane+j*32]
+        }
+    }
+    let r: u32 = 0
+    while r <= p.m {
+        let off: u32 = r*p.n
+        let q: u32 = off+p.a+(h%p.h)*128
+        let key: u32 = q+p.h*128
+        let u: f32 = v[off+p.b+h]+bits(w[p.d+h])
+        let soft: f32 = largest(0.0,u)+std.f32.ln(1.0+std.f32.exp(-std.f32.abs(u)))
+        let forget: f32 = std.f32.exp(bits(w[p.e+h])*soft)
+        let rate: f32 = sigmoid(v[off+p.c+h])
+        let prev: f32 = 0.0
+        for j in 0..4u32 {
+            k[j] = v[key+t.lane+j*32]
+            old[j] *= forget
+            prev = Warp.madd(k[j],old[j],prev)
+        }
+        let delta: f32 = rate*(v[off+p.a+2*p.h*128+row]-Warp.sum(prev))
+        let result: f32 = 0.0
+        for j in 0..4u32 {
+            let at: u32 = t.lane+j*32
+            old[j] = Warp.madd(delta,k[j],old[j])
+            v[state+(pos+r)%4*span+at] = old[j]
+            result = Warp.madd(v[q+at],old[j],result)
+        }
+        result = Warp.sum(result)
+        if t.lane == 0 {
+            v[off+p.g+row] = result
+        }
+        r += 1
+    }
+}
+
+pub fn gated_norm(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let off: u32 = (t.group&p.m)*p.n
+    let group: u32 = t.group>>(p.m&2)
+    let i: u32 = group*128+t.tid
+    let x: f32 = v[off+p.a+i]
+    let z: f32 = v[off+p.c+i]
+    let norm2: f32 = block_sum(mut sh,t.warp,t.lane,x*x)
+    v[off+p.a+i] = x*Warp.rsqrt(norm2/128.0+bits(p.d))*bits(w[p.b+t.tid])*z*sigmoid(z)
+}
+
+// Two stages. Ties go to the lower index. Non-finite logits propagate
+// an out-of-vocabulary sentinel so the host can report the problem.
+pub fn argmax(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let slot: u32 = t.group&p.m
+    let off: u32 = slot*p.n
+    let group: u32 = t.group>>(p.m&2)
+    let best: f32 = -3.4028234e38
+    let id: u32 = 2000000
+    if t.kind == 9 {
+        let j: u32 = group*128+t.tid
+        while j < p.c {
+            let value: f32 = v[off+p.a+j]
+            if invalid(value) {
+                best = bits(2139095040)
+                id = 2000000
+                break
+            }
+            if value > best || (value == best && j < id) {
+                best = value
+                id = j
+            }
+            j += 16384
+        }
+    } else {
+        best = v[off+p.a+t.tid]
+        id = uint_of(v[off+p.a+128+t.tid])
+    }
+    let peak: f32 = Warp.maximum(best)
+    if best != peak {
+        id = 2000000
+    }
+    let winner: u32 = Warp.minimum_id(id)
+    if t.lane == 0 {
+        sh[t.warp] = peak
+        sh[4+t.warp] = fp(winner)
+    }
+    Warp.sync()
+    if t.tid == 0 {
+        best = sh[0]
+        id = uint_of(sh[4])
+        for k in 1..4u32 {
+            if sh[k] > best || (sh[k] == best && sh[4+k] < fp(id)) {
+                best = sh[k]
+                id = uint_of(sh[4+k])
+            }
+        }
+        if t.kind == 9 {
+            v[off+p.b+group] = best
+            v[off+p.b+128+group] = fp(id)
+        } else {
+            v[1+slot] = fp(id)
+        }
+    }
+}

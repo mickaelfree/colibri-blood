@@ -39,6 +39,41 @@ priv fn repeat_distance(ids: [u64]) -> u64 {
     distance
 }
 
+// Detect a repeating record with variable fields, e.g. a table or a
+// list. Compare three complete periods. Some(0) means that the next
+// position varies between records, so a four-row verification is wasteful.
+// Only actual model outputs can commit a token, even in a stable column.
+priv fn record_distance(ids: [u64]) -> Option<u64> {
+    let n = ids.len()
+    for gap in 2..std.num.min(21, n/3+1) {
+        let stable: u64 = 0
+        for j in 0..gap {
+            let at = n-gap+j
+            if ids[at] == ids[at-gap] && ids[at] == ids[at-2*gap] { stable |= 1<<j }
+        }
+        let count: u64 = 0
+        let bits = stable
+        while bits != 0 {
+            bits &= bits-1
+            count += 1
+        }
+        if count*2 < gap { continue }
+        if (stable&1) == 0 {
+            if (stable&2) != 0 && (stable>>(gap-1)) != 0 { return .Some(0) }
+            break
+        }
+        if gap>=3 && (stable&2) != 0 { return .Some(gap) }
+    }
+    .None
+}
+
+test "record lookup verifies stable fields and skips a variable column" {
+    assert record_distance([42,7,9,43,7,9,44,7,9]) == .Some(0)
+    assert record_distance([7,9,42,7,9,43,7,9,44]) == .Some(3)
+    assert record_distance([9,7,8,2,1]) == .None
+    assert record_distance([1,2,3,4,5,6,7,8,9]) == .None
+}
+
 priv fn gpu_four(m: Model, files: [std.ReadMap], ids: [u64], predict: bool) -> Vec<u64>
     needs { Gpu } fails { Problem } {
     let c = m.config
@@ -75,10 +110,9 @@ priv fn advance(mut m: Model, files: [std.ReadMap], mut lookup: Lookup, token: u
         m.position += 1
         return next
     }
-    if lookup.cooldown != 0 {
-        lookup.cooldown -= 1
-    } else if remaining >= 2 && m.position + 4 <= m.config.limit {
-        let gap = repeat_distance(lookup.seen)
+    if remaining >= 2 && m.position + 4 <= m.config.limit {
+        let gap = record_distance(lookup.seen) ?? (if lookup.cooldown == 0 { repeat_distance(lookup.seen) } else { 0 })
+        if lookup.cooldown != 0 { lookup.cooldown -= 1 }
         if gap != 0 {
             let draft: Vec<u64> = [token]
             let start = lookup.seen.len() - gap

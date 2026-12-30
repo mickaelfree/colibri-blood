@@ -1,7 +1,7 @@
 namespace colibri
 
 priv fn block_words(dtype: u64) -> u64 {
-    match dtype { 12 => 48, 13 => 56, 14 => 64, _ => 0 }
+    match dtype { 12 => 40, 13 => 48, 14 => 56, _ => 0 }
 }
 
 // The first eight words are shared with the host. A recorded program reads

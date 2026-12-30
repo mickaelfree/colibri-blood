@@ -1,6 +1,6 @@
 # Colibri Blood
 
-This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.4 adds direct CUDA and Vulkan driver bindings in Blood, GPU graphs for dense Qwen2.5, and a native benchmark mode in [llama-blood](blood/LLAMA.md). GPU kernels use CUDA C++ and GLSL. See [measurements against upstream llama.cpp](blood/LLAMA-BENCHMARKS.md), [supported models and limits](blood/README.md), [earlier Colibri C results](blood/BENCHMARKS.md) and [the desktop client](blood-desktop/README.md).
+This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.5 moves the [GPU kernels](blood-gpu/README.md) to a checked subset of Blood. A specialized backend emits CUDA C++ and GLSL for the vendor compilers. [Llama Blood](blood/LLAMA.md) supports token-by-token comparison with upstream. See [measurements and remaining differences](blood/KERNEL-BENCHMARKS.md), [supported models](blood/README.md) and [the desktop client](blood-desktop/README.md).
 
 Build on Linux with Blood 0.0.26 and Clang. Add the targets you need. The example uses GTK 4, CUDA and Vulkan.
 

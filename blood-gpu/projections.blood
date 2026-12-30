@@ -1,0 +1,113 @@
+namespace kernels
+
+// Projection path used outside resident graphs. CUDA assigns a warp to
+// each row. Vulkan 1.0 uses a group of 64 with no subgroup requirements.
+pub fn project(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let cols: u32 = p.a
+    let rows: u32 = p.b
+    let inner: u32 = p.c
+    let mode: u32 = p.d
+    let width: u32 = pick(t.cuda,32,64)
+    let row: u32 = pick(t.cuda,t.group*4+t.warp,t.group)
+    let lane: u32 = t.lane
+    if row >= pick(mode==1,inner,rows) {
+        return
+    }
+    let stride: u32 = cols*inner
+    let hidden: u32 = cols+rows
+    let scales: u32 = (3*stride+3)/4
+    let sum: f32 = 0.0
+    let up: f32 = 0.0
+    let i: u32 = lane
+    if mode == 0 {
+        while i < cols {
+            sum = Warp.madd(bits(w[row*cols+i]),v[i],sum)
+            i += width
+        }
+    } else if mode == 1 {
+        while i < cols {
+            let at: u32 = row*cols+i
+            sum = Warp.madd(signed_byte(Warp.byte_at(w,at)),v[i],sum)
+            up = Warp.madd(signed_byte(Warp.byte_at(w,stride+at)),v[i],up)
+            i += width
+        }
+    } else if mode == 2 {
+        while i < inner {
+            let wt: f32 = signed_byte(Warp.byte_at(w,2*stride+row*inner+i))
+            sum = Warp.madd(wt,v[hidden+i],sum)
+            i += width
+        }
+    } else {
+        let bytes: u32 = pick(mode==12,144,pick(mode==13,176,210))
+        let start: u32 = row*(cols/256)*bytes
+        let col: u32 = 0
+        while col < cols {
+            let scale_at: u32 = start+pick(mode==14,208,0)
+            let scale_lo: f32 = Warp.half(w[scale_at/4]>>((scale_at&2)*8))
+            let scale_hi: f32 = Warp.half(w[start/4]>>16)
+            i = lane
+            while i < 256 {
+                let g: u32 = i/32
+                let j: u32 = i%32
+                let value: f32 = 0.0
+                if mode == 14 {
+                    let lo: u32 = Warp.byte_at(w,start+g/4*64+g%2*32+j)
+                    let hi: u32 = Warp.byte_at(w,start+128+g/4*32+j)
+                    lo = (lo>>(g/2%2*4))&15
+                    hi = (hi>>(g%4*2))&3
+                    let sc: f32 = scale_lo*signed_byte(Warp.byte_at(w,start+192+i/16))
+                    value = sc*(fp(lo|(hi<<4))-32.0)
+                } else {
+                    let a: u32 = Warp.byte_at(w,start+4+g%4)
+                    let b: u32 = Warp.byte_at(w,start+8+g%4)
+                    let c: u32 = Warp.byte_at(w,start+12+g%4)
+                    let scale: u32 = pick(g<4,a&63,(c&15)|((a>>6)<<4))
+                    let bias: u32 = pick(g<4,b&63,(c>>4)|((b>>6)<<4))
+                    let q: u32 = (Warp.byte_at(w,start+bytes-128+g/2*32+j)>>(g%2*4))&15
+                    if mode == 13 {
+                        q |= ((Warp.byte_at(w,start+16+j)>>g)&1)<<4
+                    }
+                    value = scale_lo*fp(scale)*fp(q)-scale_hi*fp(bias)
+                }
+                sum = Warp.madd(value,v[col+i],sum)
+                i += width
+            }
+            col += 256
+            start += bytes
+        }
+    }
+    if t.cuda {
+        sum = Warp.sum(sum)
+        if mode == 1 {
+            up = Warp.sum(up)
+        }
+    } else {
+        sh[lane] = sum
+        sh[lane+64] = up
+        let span: u32 = 32
+        while span != 0 {
+            Warp.sync()
+            if lane < span {
+                sh[lane] += sh[lane+span]
+                sh[lane+64] += sh[lane+64+span]
+            }
+            span /= 2
+        }
+        if lane == 0 {
+            sum = sh[0]
+            up = sh[64]
+        }
+    }
+    if lane == 0 {
+        if mode == 1 {
+            sum *= bits(w[scales+row])
+            up *= bits(w[scales+inner+row])
+            v[hidden+row] = sum/(1.0+std.f32.exp(-sum))*up
+        } else {
+            if mode == 2 {
+                sum *= bits(w[scales+2*inner+row])
+            }
+            v[cols+row] = sum
+        }
+    }
+}

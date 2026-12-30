@@ -1,0 +1,31 @@
+namespace kernels
+
+// The two resources are arrays of 32-bit words. Offsets in Op are words
+// except for explicit byte addresses in the weight packing functions.
+@repr(C)
+@derive(Copy)
+pub struct Op {
+    kind: u32, groups: u32, a: u32, b: u32, c: u32, d: u32, e: u32, f: u32,
+    g: u32, h: u32, i: u32, j: u32, k: u32, l: u32, m: u32, n: u32
+}
+@derive(Copy)
+pub struct Thread {
+    group: u32, tid: u32, warp: u32, lane: u32, kind: u32, cuda: bool
+}
+@derive(Copy)
+pub struct Quad { x: f32, y: f32, z: f32, w: f32 }
+
+// Intrinsics supplied by the target. sync covers the entire group, sum
+// and maximum cover one 32-lane subgroup. quad requires 16-byte alignment.
+pub service Warp {
+    fn sync()
+    fn sum(x: f32) -> f32
+    fn maximum(x: f32) -> f32
+    fn minimum_id(x: u32) -> u32
+    fn shuffle(x: u32, mask: u32) -> u32
+    fn quad(data: [f32], index: u32) -> Quad
+    fn byte_at(data: [u32], index: u32) -> u32
+    fn half(bits: u32) -> f32
+    fn madd(a: f32, b: f32, c: f32) -> f32
+    fn rsqrt(x: f32) -> f32
+}

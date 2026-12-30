@@ -1,0 +1,59 @@
+namespace kernels
+
+pub fn pick(cond: bool, a: u32, b: u32) -> u32 {
+    if cond {
+        return a
+    }
+    return b
+}
+
+pub fn fp(x: u32) -> f32 {
+    return x.to_f32()
+}
+
+pub fn uint_of(x: f32) -> u32 {
+    return x.to_u32()
+}
+
+pub fn bits(x: u32) -> f32 {
+    return std.f32.from_bits(x)
+}
+
+pub fn word(x: f32) -> u32 {
+    return x.to_bits()
+}
+
+pub fn signed_byte(x: u32) -> f32 {
+    return fp(x ^ 128) - 128.0
+}
+
+pub fn sigmoid(x: f32) -> f32 {
+    return 1.0 / (1.0 + std.f32.exp(-x))
+}
+
+pub fn largest(a: f32, b: f32) -> f32 {
+    return std.num.max(a,b)
+}
+
+pub fn invalid(x: f32) -> bool {
+    return !x.is_finite()
+}
+
+// Reuse of the same four slots requires a barrier after reading.
+pub fn block_sum(mut sh: [f32], warp: u32, lane: u32, value: f32) -> f32 needs { Warp } {
+    let part: f32 = Warp.sum(value)
+    if lane == 0 {
+        sh[warp] = part
+    }
+    Warp.sync()
+    return (sh[0]+sh[1]) + (sh[2]+sh[3])
+}
+
+pub fn block_max(mut sh: [f32], warp: u32, lane: u32, value: f32) -> f32 needs { Warp } {
+    let part: f32 = Warp.maximum(value)
+    if lane == 0 {
+        sh[warp] = part
+    }
+    Warp.sync()
+    return largest(largest(sh[0],sh[1]),largest(sh[2],sh[3]))
+}

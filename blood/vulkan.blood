@@ -183,7 +183,7 @@ priv fn vk_open(mut d: Device, dir: str) needs { Gpu, std.sys.Fs } fails { Probl
 }
 
 priv fn vk_program(d: Device, kind: u64) -> u64 needs { Gpu, std.sys.Fs } fails { Problem } {
-    let path=std.path.join(d.vk.dir,"$kind.spv")
+    let path=std.path.join(d.vk.dir,"v2-$kind.spv")
     let code=std.sys.Fs.read_regular_bounded(path,1048576) ?? fail Problem { message: "cannot read $path" }
     if code.len()<20 || code.len()%4!=0 || std.bytes.load_u32_le(code,0)!=119734787 {
         fail Problem { message: "invalid SPIR-V module $path" }

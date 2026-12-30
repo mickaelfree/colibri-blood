@@ -1,0 +1,36 @@
+namespace kernels
+
+test "packed scale bytes use signed two's complement" {
+    assert signed_byte(0) == 0.0
+    assert signed_byte(127) == 127.0
+    assert signed_byte(128) == -128.0
+    assert signed_byte(255) == -1.0
+    assert word(bits(1065353216)) == 1065353216
+    assert invalid(bits(2139095040))
+}
+
+test "the same SwiGLU function runs on Blood's native test engine" {
+    let p = Op { kind: 3, groups: 4, a: 0, b: 128, c: 0, d: 0, e: 0, f: 0,
+        g: 0, h: 0, i: 0, j: 0, k: 0, l: 0, m: 3, n: 256 }
+    let data = Vec.filled<f32>(1024,0.0)
+    for i in 0..4 {
+        data[i*256+3] = 1.0
+        data[i*256+131] = i.to_f32()+1.0
+        let t = Thread { group: i.to_u32(), tid: 3, lane: 3, warp: 0, kind: 3, cuda: false }
+        swiglu(p,t,mut data)
+    }
+    for i in 0..4 {
+        assert std.f32.abs(data[i*256+3]-0.7310586*(i.to_f32()+1.0)) < 0.00001
+        assert data[i*256+131] == i.to_f32()+1.0
+    }
+}
+
+test "target lowering preserves literals, shifts and storage" {
+    assert expression("Warp.byte_at(w,n>>2)",true) == "BYTE(w,n>>2u)"
+    assert expression("Warp.madd(a,-1.0,b)",true) == "fmaf(a,-1.0f,b)"
+    assert expression("Warp.madd(a,-1.0,b)",false) == "fma(a,-1.0,b)"
+    assert expression("block_sum(mut sh,t.warp,t.lane,x)",false) == "block_sum(wid,lid,x)"
+    assert expression("block_sum(mut sh,t.warp,t.lane,x)",true) == "block_sum(sh,wid,lid,x)"
+    assert statement("let result: [f32;2] = [a,b]",false) == "float result[2] = float[2](a,b);"
+    assert statement("let result: [f32;2] = [a,b]",true) == "float result[2] = {a,b};"
+}

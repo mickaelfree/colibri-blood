@@ -1,0 +1,165 @@
+namespace kernels
+
+// A small source-to-source backend for the checked, allocation-free
+// subset used in this package. The build always runs blood check first.
+priv fn digit(c: u8) -> bool { c >= 48 && c <= 57 }
+priv fn alpha(c: u8) -> bool { c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) }
+
+priv fn expression(src: str, cuda: bool) -> str {
+    let line = src.replace("mut sh,", if cuda { "sh," } else { "" })
+    line = line.replace("x.to_f32()", "float(x)").replace("x.to_u32()", "uint(x)")
+    line = line.replace("x.to_bits()", if cuda { "__float_as_uint(x)" } else { "floatBitsToUint(x)" })
+    line = line.replace("!x.is_finite()", "IS_BAD(x)")
+    let i: u64 = 0
+    let out = ""
+    while i < line.len() {
+        let start = i
+        let c = line.byte(i)
+        i += 1
+        if alpha(c) {
+            while i < line.len() && (alpha(line.byte(i)) || digit(line.byte(i)) || line.byte(i)==46) {
+                i += 1
+            }
+            out.push(spelling(line[start..i].clone(),cuda))
+        } else if digit(c) {
+            while i < line.len() && (digit(line.byte(i)) || line.byte(i)==46 || line.byte(i)==101) {
+                i += 1
+            }
+            let literal = line[start..i]
+            out.push(literal)
+            if literal.contains(".") {
+                if cuda { out.push("f") }
+            } else {
+                out.push("u")
+                if line[i..].starts_with("u32") { i += 3 }
+            }
+        } else {
+            out.push(line[start..i])
+        }
+    }
+    move out
+}
+
+priv fn statement(src: str, cuda: bool) -> str {
+    if src == "}" || src == "} else {" { return src.clone() }
+    if src.starts_with("let ") {
+        let parts = src[4..].clone().split(" = ")
+        let names = parts[0].clone().split(": ")
+        let name = names[0]
+        let ty = names[1]
+        let init = parts[1]
+        if ty.starts_with("[f32;") {
+            let count = ty[5..ty.len()-1]
+            let data = init[1..init.len()-1].clone()
+            if data.starts_with("0.0;") {
+                return "float $name[$count]; UNROLL for (uint init_i=0u; init_i<$count; ++init_i) $name[init_i]=0.0;"
+            }
+            let elems = expression(data,cuda)
+            if cuda { return "float $name[$count] = {$elems};" }
+            return "float $name[$count] = float[$count]($elems);"
+        }
+        let value = expression(init,cuda)
+        return "${spelling(ty,cuda)} $name = $value;"
+    }
+    for keyword in ["if","} else if","while"] {
+        if src.starts_with("$keyword ") && src.ends_with(" {") {
+            let cond = expression(src[keyword.len()+1..src.len()-2].clone(),cuda)
+            return "$keyword ($cond) {"
+        }
+    }
+    if src.starts_with("for ") && src.ends_with(" {") {
+        let parts = src[4..src.len()-2].clone().split(" in ")
+        let name = parts[0]
+        let range = parts[1].clone().split("..")
+        let start = expression(range[0],cuda)
+        let end = expression(range[1],cuda)
+        return "UNROLL for (uint $name=$start; $name<$end; ++$name) {"
+    }
+    assert !src.contains("{") && !src.contains("}") && !src.contains(";")
+    "${expression(src,cuda)};"
+}
+
+priv fn body(lines: Vec<str>, cuda: bool) -> str {
+    let out = ""
+    for i in 1..lines.len() {
+        let src = lines[i]
+        if src == "}" { return move out }
+        let line = src.trim()
+        if line.is_empty() || line.starts_with("//") { continue }
+        out.push(src[..src.len()-line.len()])
+        out.push(statement(line,cuda))
+        out.push("\n")
+    }
+    assert false
+    move out
+}
+
+priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
+    let code = ""
+    let chunks = src.split("\npub fn ")
+    for i in 1..chunks.len() {
+        let lines = chunks[i].lines()
+        let sig = lines[0].clone().split("(")
+        if portable && sig[0].starts_with("block_") { continue }
+        let args = sig[1].clone().split(") -> ")
+        let result = args[1].clone().split(" ")
+        let params: Vec<str> = []
+        for field in args[0].clone().split(", ") {
+            if field == "mut sh: [f32]" {
+                if cuda { params.push("float *sh") }
+            } else {
+                let item = field.split(": ")
+                params.push("${spelling(item[1],cuda)} ${item[0]}")
+            }
+        }
+        if cuda { code.push("__device__ __forceinline__ ") }
+        code.push("${spelling(result[0],cuda)} ${sig[0]}(${std.text.join(params,", ")}) {\n")
+        code.push(body(lines,cuda))
+        code.push("}\n")
+    }
+    move code
+}
+
+// Fail the build if the compiler host violates the representation and
+// slot-addressing assumptions used by the target programs.
+priv fn check_host() {
+    assert word(bits(1065353216)) == 1065353216 && invalid(bits(2139095040))
+    assert signed_byte(128) == -128.0 && signed_byte(255) == -1.0
+    let p = Op { kind: 3, groups: 4, a: 0, b: 128, c: 0, d: 0, e: 0, f: 0,
+        g: 0, h: 0, i: 0, j: 0, k: 0, l: 0, m: 3, n: 256 }
+    let v = Vec.filled<f32>(1024,1.0)
+    swiglu(p,Thread { group: 2, tid: 0, warp: 0, lane: 0, kind: 3, cuda: false },mut v)
+    assert v[0] == 1.0 && std.f32.abs(v[512]-0.7310586) < 0.00001
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    check_host()
+    let args = std.os.args()
+    if args.len()!=1 { return 2 }
+    let cuda = args[0]=="cuda"
+    let k = if cuda { 0 } else { std.num.parse_u64(args[0]) ?? 99 }
+    if k>=18 { return 2 }
+    let names = ["pack","dense","norm","swiglu","rope","attend","convolve","recurrent",
+                 "gated_norm","argmax","argmax","project","packed","packed","packed","packed","packed","packed"]
+    let sources = Map.new<str,str>()
+    for file in ["matrices","attention","recurrent","projections"] {
+        let src = std.sys.Fs.read_text("$file.blood")?
+        let chunks = src.split("\npub fn ")
+        for i in 1..chunks.len() {
+            let lines = chunks[i].lines()
+            let signature = lines[0].clone().split("(")
+            sources.insert(signature[0].clone(),body(lines,cuda))
+        }
+    }
+    let output = prelude(cuda,k)
+    output.push(helpers(std.sys.Fs.read_text("math.blood")?,cuda,!cuda && k==11))
+    for j in 0..18 {
+        if !cuda && k!=j { continue }
+        output.push(entry(cuda,j))
+        let .Some(s) = sources.get_view(names[j]) else { return 1 }
+        output.push(s)
+        output.push("}\n")
+    }
+    std.sys.Stdio.write_out(output)?
+    0
+}

@@ -63,7 +63,7 @@ priv fn cu_open(mut d: Device, dir: str) needs { Gpu } fails { Problem } {
             fail Problem { message: "invalid CUDA program path" }
         check_driver(Gpu.module(a.cuModuleLoad,mut d.cu.module,path),"cuModuleLoad colibri-cuda.fatbin")?
         for i in 0..18 {
-            let name = std.ffi.CStr.from_str("graph_$i") ?? fail Problem { message: "invalid kernel name" }
+            let name = std.ffi.CStr.from_str("graph_v2_$i") ?? fail Problem { message: "invalid kernel name" }
             let address: u64 = 0
             check_driver(Gpu.function(a.cuModuleGetFunction,mut address,d.cu.module,name),"cuModuleGetFunction $i")?
             d.cu.functions.push(address)
