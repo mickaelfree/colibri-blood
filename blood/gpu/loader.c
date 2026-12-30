@@ -1,6 +1,7 @@
 // Linux loader. A CPU-only build needs neither GPU headers nor driver libraries.
 #define _POSIX_C_SOURCE 200809L
 #include "api.h"
+#include "graph.h"
 #include <dlfcn.h>
 #include <limits.h>
 #include <unistd.h>
@@ -21,6 +22,9 @@ typedef struct {
     void *library, *state;
     const gpu_api *api;
     table dense, experts;
+    const graph_api *graph;
+    size_t words, dimension, scratch;
+    int ready;
 } session;
 
 static void discard(session *s, slot *w) {
@@ -38,6 +42,7 @@ static void clear(session *s, table *t) {
 void colibri_gpu_close(uint64_t device) {
     session *s = (session *)(uintptr_t)device;
     if (!s) return;
+    if (s->graph) s->graph->drop(s->state);
     clear(s, &s->dense);
     clear(s, &s->experts);
     if (s->state) s->api->destroy(s->state);
@@ -174,4 +179,84 @@ int32_t colibri_gpu_packed(uint64_t device, uint64_t key, uint64_t dtype, const 
         n / bytes / ny != nx / 256)
         GPU_ERROR("invalid packed GPU dimensions or type");
     return dispatch((session *)(uintptr_t)device, key, 0, raw, n, NULL, 0, x, y, nx, ny, 0, dtype, error);
+}
+
+// A v2 plugin without the optional graph extension still runs projections.
+void colibri_graph_clear(uint64_t device) {
+    session *s = (session *)(uintptr_t)device;
+    if (s && s->graph) {
+        s->graph->drop(s->state);
+        s->graph = NULL;
+        s->ready = 0;
+    }
+}
+
+int32_t colibri_graph_begin(uint64_t device, uint64_t weights, uint64_t scratch,
+                            uint64_t dim, char *error, size_t len) {
+    if (len < GPU_ERROR_SIZE) return -1;
+    session *s = (session *)(uintptr_t)device;
+    if (!s || s->graph || !weights || !dim || dim > 65536 || scratch < dim + 4 ||
+        weights > UINT32_MAX / 4 || scratch > UINT32_MAX / 4)
+        GPU_ERROR("invalid graph size");
+    const graph_api *(*entry)(void) = dlsym(s->library, "colibri_graph_v1");
+    if (!entry || !(s->graph = entry())) GPU_ERROR("GPU module lacks graph support");
+    s->words = weights;
+    s->dimension = dim;
+    s->scratch = scratch;
+    return s->graph->begin(s->state, weights * 4, scratch * 4, dim, error);
+}
+
+int32_t colibri_graph_put(uint64_t device, uint64_t offset, uint64_t type,
+                          const void *raw, size_t bytes, char *error, size_t len) {
+    if (len < GPU_ERROR_SIZE) return -1;
+    session *s = (session *)(uintptr_t)device;
+    if (!s || !s->graph || s->ready || offset >= s->words || type > 14 || !bytes)
+        GPU_ERROR("invalid graph upload");
+    unsigned stride = type ? disk_bytes(type) : 4;
+    if (!stride || bytes % stride || bytes / stride > (s->words - offset) / (type ? packed_words(type) : 1))
+        GPU_ERROR("invalid graph weight span");
+    return s->graph->put(s->state, offset, type, raw, bytes, error);
+}
+
+int32_t colibri_graph_record(uint64_t device, const uint32_t *words, size_t n,
+                             uint64_t body, char *error, size_t len) {
+    if (len < GPU_ERROR_SIZE) return -1;
+    session *s = (session *)(uintptr_t)device;
+    if (!s || !s->graph || s->ready || !body || n % 16 || body >= n/16 || n/16 > 32768)
+        GPU_ERROR("invalid graph length");
+    graph_op *ops = malloc(n * sizeof(*ops) / 16);
+    if (!ops) GPU_ERROR("graph host allocation failed");
+    memcpy(ops, words, n * sizeof(uint32_t));
+    for (size_t i = 0; i < n/16; i++) {
+        if (!ops[i].kind || ops[i].kind > 14 || ops[i].kind == 11 || !ops[i].groups || ops[i].groups > 262144) {
+            free(ops);
+            GPU_ERROR("invalid graph command");
+        }
+    }
+    if (n/16 < 3 || ops[n/16-2].kind != 9 || ops[n/16-1].kind != 10 ||
+        ops[n/16-2].c > 1048576 || ops[n/16-2].a + (size_t)ops[n/16-2].c > s->scratch ||
+        ops[0].n < s->dimension || ops[0].n * (size_t)4 + 8 > s->scratch) {
+        free(ops);
+        GPU_ERROR("invalid graph output layout");
+    }
+    int result = s->graph->record(s->state, ops, n/16, body, error);
+    free(ops);
+    s->ready = !result;
+    return result;
+}
+
+int32_t colibri_graph_step(uint64_t device, const float *x, size_t dim, uint64_t position,
+                           uint32_t predict, uint32_t *answer, size_t count, char *error, size_t len) {
+    if (len < GPU_ERROR_SIZE) return -1;
+    session *s = (session *)(uintptr_t)device;
+    if (!s || !s->ready || (count != 1 && count != 4) || dim != s->dimension * count || position > 4096 - count)
+        GPU_ERROR("invalid graph input");
+    return s->graph->step(s->state, x, position, 2 * (count == 4) + !!predict, answer, error);
+}
+
+int32_t colibri_graph_logits(uint64_t device, float *out, size_t count, char *error, size_t len) {
+    if (len < GPU_ERROR_SIZE) return -1;
+    session *s = (session *)(uintptr_t)device;
+    if (!s || !s->ready || !count || count > 1048576) GPU_ERROR("invalid graph logits request");
+    return s->graph->logits(s->state, out, count, error);
 }

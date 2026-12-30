@@ -1,11 +1,11 @@
 # Colibri Blood
 
-Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.2 lit OLMoE int8 et plusieurs familles de modèles texte GGUF. Les calculs CUDA et Vulkan utilisent des modules natifs facultatifs. Consulte les [modèles pris en charge](blood/README.md), les [mesures comparatives avec le C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
+Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.3 ajoute un exécutable [llama-blood](blood/LLAMA.md), l’échantillonnage sur GGUF et les graphes de calcul sur GPU pour Qwen3, Qwen3.5 et Llama denses. Les calculs CUDA et Vulkan utilisent des modules natifs facultatifs. Consulte les [modèles pris en charge](blood/README.md), les [mesures comparatives avec le C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
 
 Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet exemple inclut GTK 4, CUDA et Vulkan.
 
 ```sh
-./build-blood.sh cuda vulkan desktop
+./build-blood.sh cuda vulkan desktop llama
 ./dist-blood/colibri-gui
 ./dist-blood/colibri-blood chat /chemin/modele.gguf --backend cuda --stats
 ```

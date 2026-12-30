@@ -4,6 +4,7 @@ namespace colibri
 // row, normalization vectors and the active experts are needed at each step.
 priv struct History { k: Vec<f32>, v: Vec<f32> }
 priv struct Transformer {
+    graph: bool = false, sampling: Sampling = Sampling {},
     file: GgFile, kv: Vec<History>, width: u64, kv_heads: u64, window: u64,
     local_theta: f32, factor: f32, original: u64, style: str, interleaved: bool,
     head: str, temperature: f32, freqs: Vec<f32>, rotated: u64, budget: u64
@@ -272,6 +273,14 @@ priv fn gg_step(mut state: Transformer, files: [std.ReadMap], c: Config, device:
     let stride = gg_bytes(t.dtype, d)?
     let at = t.offset + stride * token
     let x = gg_decode(mapped(files, t.file, at, stride)?, t.dtype, d)?
+    if state.graph {
+        let best = gpu_predict(device, x, pos, predict, c.vocab)?
+        if !predict || greedy(state.sampling) { return best }
+        let logits = Vec.filled<f32>(c.vocab, 0.0)
+        let error = std.bytes.Bytes.zeroed(256)
+        if Gpu.logits(device, mut logits, mut error) != 0 { fail gpu_error(error) }
+        return sample(mut state.sampling, logits)?
+    }
     let gemma = c.arch == "gemma3"
     if gemma {
         let gain = std.f32.sqrt(d.to_f32())
@@ -335,5 +344,6 @@ priv fn gg_step(mut state: Transformer, files: [std.ReadMap], c: Config, device:
     }
     if !predict { return 0 }
     let norm = rms(x, vector(g, files, "output_norm.weight", d)?, c.eps)
-    argmax(gg_project(g, files, state.head, norm, c.vocab, 0, 0, device, c.layers*16, budget)?)?
+    let scores = gg_project(g, files, state.head, norm, c.vocab, 0, 0, device, c.layers*16, budget)?
+    sample(mut state.sampling, scores)?
 }

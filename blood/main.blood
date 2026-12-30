@@ -1,7 +1,7 @@
 namespace colibri
 
 priv const HELP: str = """
-Colibri Blood 0.2  /  CPU, CUDA, Vulkan
+Colibri Blood 0.3  /  CPU, CUDA, Vulkan
   colibri-blood convert HF_MODEL NEW_DIRECTORY
   colibri-blood info MODEL
   colibri-blood encode MODEL "text"
@@ -14,11 +14,14 @@ Colibri Blood 0.2  /  CPU, CUDA, Vulkan
 
 MODEL is a directory of Colibri int8 OLMoE safetensors or a .gguf file (first shard for split models).
 --gpu-mib N sets the GGUF weight residency cutoff (default 2560 MiB).
-Select --backend cpu|cuda|vulkan. Greedy decoding. Default 64 tokens and 4 cached experts per layer.
+GGUF --graph auto|on|off selects resident GPU execution for supported dense Qwen and Llama models.
+Use --batch 1 to disable four-token prefill and verified prompt lookup on GPU graphs.
+GGUF sampling: --temp T --top-k K --top-p P --seed S. Temperature 0 selects greedy decoding.
+Select --backend cpu|cuda|vulkan. Default 64 tokens and 4 cached experts per layer.
 In chat, use /reset to forget the conversation and /quit to exit.
 """
 
-priv struct Settings { backend: str = "cpu", port: u64 = 8080, gpu_mib: u64 = 2560, tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
+priv struct Settings { sampling: Sampling = Sampling {}, context: u64 = 0, batch: bool = true, graph: str = "auto", backend: str = "cpu", port: u64 = 8080, gpu_mib: u64 = 2560, tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
 
 priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Problem } {
     let settings = Settings { capacity: std.num.min(c.experts, 4), tokens: std.num.min(c.limit, 64) }
@@ -31,13 +34,38 @@ priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Probl
             continue
         }
         if i >= args.len() { fail Problem { message: "unexpected or incomplete option $flag" } }
+        if args[1].ends_with(".gguf") && (flag == "--temp" || flag == "--top-p" || flag == "--top-k" || flag == "--seed") {
+            if flag == "--temp" || flag == "--top-p" {
+                let v = std.num.parse_f64(args[i]) ?? fail Problem { message: "expected a number after $flag" }
+                if flag == "--temp" { settings.sampling.temperature = v.to_f32() }
+                else { settings.sampling.p = v.to_f32() }
+            } else {
+                let v = std.num.parse_u64(args[i]) ?? fail Problem { message: "expected an integer after $flag" }
+                if flag == "--seed" { settings.sampling.seed = v }
+                else { settings.sampling.k = v }
+            }
+            i += 1
+            continue
+        }
+        if flag == "--graph" && args[1].ends_with(".gguf") {
+            if args[i] != "auto" && args[i] != "off" && args[i] != "on" {
+                fail Problem { message: "expected --graph auto, on or off" }
+            }
+            settings.graph = args[i].clone()
+            i += 1
+            continue
+        }
         if flag == "--backend" {
             settings.backend = args[i].clone()
             i += 1
             continue
         }
         let n = std.num.parse_u64(args[i]) ?? 0
-        if flag == "--cache" && !args[1].ends_with(".gguf") && n >= 1 && n <= c.experts {
+        if flag == "--ctx-size" && args[1].ends_with(".gguf") && n >= 1 && n <= c.limit {
+            settings.context = n
+        } else if flag == "--batch" && args[1].ends_with(".gguf") && (n == 1 || n == 4) {
+            settings.batch = n == 4
+        } else if flag == "--cache" && !args[1].ends_with(".gguf") && n >= 1 && n <= c.experts {
             settings.capacity = n
         } else if flag == "--port" && args[0] == "serve" && n > 0 && n <= 65535 {
             settings.port = n
@@ -50,6 +78,7 @@ priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Probl
         }
         i += 1
     }
+    check_sampling(settings.sampling)?
     settings
 }
 
@@ -66,7 +95,19 @@ priv fn check_prompt(c: Config, ids: [u64], count: u64, position: u64) fails { P
 priv fn prefill(mut m: Model, files: [std.ReadMap], ids: [u64]) -> u64
     needs { Gpu, std.tasks.Tasks } fails { Problem } {
     let next: u64 = 0
-    for i in 0..ids.len() { next = forward(mut m, files, ids[i], i + 1 == ids.len())? }
+    let i: u64 = 0
+    if m.batch {
+        while i + 4 <= ids.len() {
+            let answers = gpu_four(m, files, ids[i..i+4], i + 4 == ids.len())?
+            m.position += 4
+            i += 4
+            next = answers[3]
+        }
+    }
+    while i < ids.len() {
+        next = forward(mut m, files, ids[i], i + 1 == ids.len())?
+        i += 1
+    }
     next
 }
 
@@ -94,9 +135,10 @@ priv fn by_id(mut m: Model, files: [std.ReadMap], ids: Vec<u64>, count: u64, sta
     let next = prefill(mut m, files, ids)?
     let first = std.sys.Clock.now()
     let result: Vec<u64> = []
+    let lookup = new_lookup(m.batch, ids)
     for i in 0..count {
         result.push(next)
-        if i + 1 < count { next = forward(mut m, files, next, true)? }
+        if i + 1 < count { next = advance(mut m, files, mut lookup, next, count-i-1)? }
     }
     if stats { report(m, start, first, std.sys.Clock.now(), count) }
     move result
@@ -207,6 +249,19 @@ priv fn run_gg(args: Vec<str>, start: u64) -> u8
     }
     let c = gg_config(g)?
     let settings = options(args, start, c)?
+    if settings.context != 0 { c.limit = settings.context }
+    if command == "tokenize" || command == "detokenize" {
+        let tok = gg_tokenizer(g, c.vocab)?
+        if command == "tokenize" {
+            let ids = with_bos(c, encode(tok, args[2])?, true)
+            std.sys.Stdio.write_out("${std.json.encode(ids)}\n")?
+        } else {
+            let ids = std.json.decode<Vec<u64>>(args[2])?
+            let text = detokenize(tok, c, ids)?
+            std.sys.Stdio.write_out("${std.json.encode(text)}\n")?
+        }
+        return 0
+    }
     if command == "encode" {
         if args.len() != start { fail Problem { message: "encode takes a single prompt" } }
         let ids = encode(gg_tokenizer(g, c.vocab)?, args[2])?
@@ -219,6 +274,21 @@ priv fn run_gg(args: Vec<str>, start: u64) -> u8
     defer gpu_close(device)
     let files = maps.view_linear()
     let m = gg_model(move g, files, c, device, settings.gpu_mib)?
+    m.gg[0].sampling = settings.sampling
+    if settings.graph == "on" && device == 0 { fail Problem { message: "--graph on requires cuda or vulkan" } }
+    if device != 0 && settings.graph != "off" {
+        let active = true
+        upload_program(m.gg[0], c, files, device) catch {
+            Problem { message } => {
+                if settings.graph == "on" { fail Problem { message } }
+                if settings.stats { std.sys.Stdio.eprintln("Using separate GPU projections: $message") }
+                active = false
+            }
+        }
+        m.batch = active && settings.batch && greedy(settings.sampling)
+        m.gg[0].graph = active
+        if active && settings.stats { std.sys.Stdio.eprintln("Resident GPU graph: ${settings.backend} ${c.arch}") }
+    }
     if command == "verify" || command == "ids" {
         return numeric(command, args[2], mut m, files, settings)?
     }

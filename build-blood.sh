@@ -19,6 +19,9 @@ compile blood colibri-blood
 for target do
     case "$target" in
         cuda|vulkan) make -C "$root/blood/gpu" OUT="$out" "$target" ;;
+        llama)
+            (cd "$root/blood" && BLOOD_DB="$db/blood" blood build colibri.llama.main -o "$out/llama-blood")
+            ;;
         desktop)
             compile blood-desktop colibri-blood-desktop
             cat >"$out/colibri-gui" <<'LAUNCH'
@@ -29,7 +32,7 @@ exec "$here/colibri-blood-desktop" "${1:-}" "$here/colibri-blood" "${2:-cpu}"
 LAUNCH
             chmod +x "$out/colibri-gui"
             ;;
-        *) echo "usage: $0 [cuda] [vulkan] [desktop]" >&2; exit 2 ;;
+        *) echo "usage: $0 [cuda] [vulkan] [desktop] [llama]" >&2; exit 2 ;;
     esac
 done
 printf 'Built in %s\n' "$out"

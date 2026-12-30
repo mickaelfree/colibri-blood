@@ -1,0 +1,125 @@
+namespace colibri
+
+// A standalone GGUF frontend. It shares the Blood tensor engine with
+// Colibri and never invokes an external executable or loads libllama.
+priv const LLAMA_HELP: str = """
+llama-blood 0.3  /  local GGUF text generation
+  llama-blood -m model.gguf -p "Once upon a time" -n 64
+  llama-blood -m model.gguf -cnv [-p "Question"]
+  llama-blood -m model.gguf --server --port 8080
+  llama-blood -m model.gguf --tokenize -p "text"
+  llama-blood -m model.gguf --detokenize '[1,9038,2501,263,931]'
+  llama-blood -m model.gguf --info
+
+-m, --model PATH       GGUF (first file for a split model)
+-p, --prompt TEXT      raw prompt, or a chat turn with -cnv
+-n, --n-predict N      maximum new tokens (default 64)
+-c, --ctx-size N       limit up to the training context or 4096
+--backend DEVICE       cpu (default), cuda, vulkan
+-ngl, --gpu-layers     0 selects CPU, 99 or all selects CUDA
+--temp T               temperature, 0 for greedy (default)
+--top-k K --top-p P    candidate count 1..1024 and cumulative probability (0,1]
+-s, --seed S           unsigned seed for sampling (default 42)
+--stats                timings on stderr
+--graph auto|on|off    use a resident GPU graph where supported
+--batch 1|4            greedy batch size for resident graphs
+--gpu-mib N            weight budget for resident graphs
+"""
+
+priv fn detokenize(t: Tokenizer, c: Config, ids: [u64]) -> str fails { Problem } {
+    let bytes: Vec<u8> = []
+    for i in 0..ids.len() {
+        let id = ids[i]
+        if id >= t.pieces.len() { fail Problem { message: "invalid token $id" } }
+        if i == 0 && c.bos == .Some(id) { continue }
+        if c.eos == .Some(id) { continue }
+        if bytes.len() + t.pieces[id].len() > 4194304 { fail Problem { message: "decoded text too long" } }
+        bytes.append_copy(t.pieces[id])
+    }
+    if t.gg is .Some(spec) {
+        if spec.split == .SentencePiece && spec.prefix && !bytes.is_empty() && bytes[0] == 32 {
+            return std.text.from_utf8_lossy(bytes[1..])
+        }
+    }
+    std.text.from_utf8_lossy(bytes)
+}
+
+priv fn llama_run(args: Vec<str>) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError, std.json.Bad } {
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        std.sys.Stdio.write_out("$LLAMA_HELP\n")?
+        return 0
+    }
+    let path = ""
+    let input = ""
+    let supplied = false
+    let mode = "generate"
+    let flags: Vec<str> = []
+    let i: u64 = 0
+    while i < args.len() {
+        let flag = args[i]
+        i += 1
+        if flag == "-cnv" || flag == "--conversation" || flag == "--server" || flag == "--info" ||
+            flag == "--tokenize" || flag == "--detokenize" {
+            if mode != "generate" { fail Problem { message: "choose one mode" } }
+            mode = match flag {
+                "--server" => "serve", "--info" => "info", "--tokenize" => "tokenize",
+                "--detokenize" => "detokenize", _ => "chat"
+            }
+            if mode != "detokenize" { continue }
+        }
+        if flag == "--stats" { flags.push(flag.clone()); continue }
+        if i == args.len() { fail Problem { message: "missing value for $flag" } }
+        let value = args[i]
+        i += 1
+        if flag == "-m" || flag == "--model" { path = value.clone() }
+        else if flag == "-p" || flag == "--prompt" || flag == "--detokenize" {
+            if supplied { fail Problem { message: "duplicate prompt" } }
+            input = value.clone()
+            supplied = true
+        } else if flag == "-ngl" || flag == "--gpu-layers" {
+            if value != "0" && value != "99" && value != "all" {
+                fail Problem { message: "partial layer placement is unavailable. Use --backend cpu, cuda or vulkan" }
+            }
+            flags.push("--backend")
+            flags.push(if value == "0" { "cpu" } else { "cuda" })
+        } else {
+            let option = match flag {
+                "-n" | "--n-predict" => "--tokens", "-c" => "--ctx-size", "-s" => "--seed",
+                "--ctx-size" | "--temp" | "--top-p" | "--top-k" | "--seed" | "--port" |
+                "--backend" | "--graph" | "--batch" | "--gpu-mib" => flag.clone(),
+                _ => fail Problem { message: "unsupported option $flag" }
+            }
+            flags.push(move option)
+            flags.push(value.clone())
+        }
+    }
+    if !path.ends_with(".gguf") { fail Problem { message: "use -m with a local .gguf file" } }
+    if mode == "chat" && supplied { mode = "ask" }
+    if supplied != (mode == "generate" || mode == "tokenize" || mode == "detokenize" || mode == "ask") {
+        fail Problem { message: "check the prompt for this mode, see --help" }
+    }
+    let cmd: Vec<str> = [mode, path]
+    if supplied { cmd.push(move input) }
+    let start = cmd.len()
+    cmd.append_move(move flags)
+    run_gg(cmd, start)?
+}
+
+pub fn llama_cli() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env, Gpu, std.tasks.Tasks } {
+    llama_run(std.os.args()) catch {
+        Problem { message } => {
+            std.sys.Stdio.eprintln("llama-blood: $message")
+            2
+        },
+        std.sys.IoError { path, kind } => {
+            std.sys.Stdio.eprintln("llama-blood: $path ${kind.message()}")
+            2
+        },
+        std.json.Bad { at, expected, .. } => {
+            std.sys.Stdio.eprintln("llama-blood: invalid JSON at byte $at, expected $expected")
+            2
+        }
+    }
+}

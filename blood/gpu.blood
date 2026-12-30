@@ -4,6 +4,12 @@ namespace colibri
 // Expert keys identify Blood's LRU slots, and id changes on replacement.
 // All buffers are borrowed for a single call, never retained by the driver.
 extern service Gpu {
+    fn begin(device: u64, weights: u64, scratch: u64, dim: u64, mut error: [u8]) -> i32 = "colibri_graph_begin"
+    fn put(device: u64, offset: u64, dtype: u64, raw: [u8], mut error: [u8]) -> i32 = "colibri_graph_put"
+    fn record(device: u64, plan: [u32], body: u64, mut error: [u8]) -> i32 = "colibri_graph_record"
+    fn step(device: u64, x: [f32], pos: u64, predict: u32, mut answer: [u32], mut error: [u8]) -> i32 = "colibri_graph_step"
+    fn logits(device: u64, mut out: [f32], mut error: [u8]) -> i32 = "colibri_graph_logits"
+    fn clear(device: u64) = "colibri_graph_clear"
     fn open(kind: u32, mut error: [u8]) -> u64 = "colibri_gpu_open"
     fn close(device: u64) = "colibri_gpu_close"
     fn dense(device: u64, key: u64, w: [f32], x: [f32], mut y: [f32], mut error: [u8]) -> i32 = "colibri_gpu_dense"

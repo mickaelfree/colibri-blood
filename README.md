@@ -1,11 +1,11 @@
 # Colibri Blood
 
-This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.2 supports merged OLMoE int8 weights and several GGUF text models. CUDA and Vulkan use optional native kernels. See [supported models and limits](blood/README.md), [benchmarks against C](blood/BENCHMARKS.md) and [the desktop client](blood-desktop/README.md).
+This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.3 adds a standalone [llama-blood](blood/LLAMA.md) executable, GGUF sampling and resident GPU graphs for dense Qwen3, Qwen3.5 and Llama models. CUDA and Vulkan use optional native kernels. See [supported models and limits](blood/README.md), [benchmarks against C](blood/BENCHMARKS.md) and [the desktop client](blood-desktop/README.md).
 
 Build on Linux with Blood 0.0.26 and Clang. Add the targets you need. The example uses GTK 4, CUDA and Vulkan.
 
 ```sh
-./build-blood.sh cuda vulkan desktop
+./build-blood.sh cuda vulkan desktop llama
 ./dist-blood/colibri-gui
 ./dist-blood/colibri-blood chat /path/to/model.gguf --backend cuda --stats
 ```

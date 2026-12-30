@@ -120,11 +120,20 @@ fn visible_reply(raw: [u8], final: bool) -> str {
     for b in raw {
         if b == 9 || b == 10 || (b >= 32 && b != 127) { data.push_byte(b) }
     }
-    if !final {
-        let length = std.bytes.utf8_safe_prefix_len(data, data.len())
-        return std.text.from_utf8_lossy(data.view_of()[..length])
+    let end = if final { data.len() } else { std.bytes.utf8_safe_prefix_len(data, data.len()) }
+    let text = std.text.from_utf8_lossy(data.view_of()[..end])
+    // Some Qwen chat templates emit an empty thinking block. Remove only
+    // this leading placeholder, preserving code examples and actual text.
+    let start: u64 = 0
+    if text.starts_with("<think>") {
+        let close = text.find("</think>") ?? 0
+        if close >= 7 {
+            if text[7..close].trim().is_empty() {
+                start = close + 8
+                while start < text.len() && text.byte(start) == 10 { start += 1 }
+            }
+        }
     }
-    let text = std.text.from_utf8_lossy(data)
-    if text.ends_with("\n") { return text[..text.len() - 1].clone() }
-    text
+    let last = if final && text.len() > start && text.ends_with("\n") { text.len()-1 } else { text.len() }
+    text[start..last].clone()
 }

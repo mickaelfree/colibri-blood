@@ -101,15 +101,39 @@ priv fn api_chat(t: Tokenizer, c: Config, raw: std.json.Cursor) -> Vec<u64>
 }
 
 priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings,
-    body: [u8], dialog: bool) -> str
+    body: [u8], route: str) -> str
     needs { std.sys.Clock, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem, std.json.Bad } {
     let doc = std.json.Cursor.new(body)
     let raw = doc.next_doc()? ?? fail Problem { message: "empty request" }
     if doc.next_doc()?.is_some() { fail Problem { message: "multiple JSON documents" } }
-    if raw.bool_or("stream", false)? || raw.u64_or("n", 1)? != 1 || raw.f64_or("temperature", 0.0)? != 0.0 {
-        fail Problem { message: "one greedy response per request, stream=false and temperature=0" }
+    if route == "/tokenize" {
+        let tokens = encode(t, raw.field("content")?.as_str()?)?
+        let ids = with_bos(m.config, move tokens, raw.bool_or("add_special", false)?)
+        return "{\"tokens\":${std.json.encode(ids)}}"
     }
-    let count = raw.u64_or("max_tokens", raw.u64_or("max_completion_tokens", settings.tokens)?)?
+    if route == "/detokenize" {
+        let ids = raw.field("tokens")?.decode<Vec<u64>>()?
+        let text = detokenize(t, m.config, ids)?
+        return "{\"content\":${std.json.encode(text)}}"
+    }
+    if raw.bool_or("stream", false)? || raw.u64_or("n", 1)? != 1 {
+        fail Problem { message: "one response per request, stream=false" }
+    }
+    let dialog = route == "/v1/chat/completions"
+    let sampling = Sampling {
+        temperature: raw.f64_or("temperature", settings.sampling.temperature.to_f64())?.to_f32(),
+        k: raw.u64_or("top_k", settings.sampling.k)?,
+        p: raw.f64_or("top_p", settings.sampling.p.to_f64())?.to_f32(),
+        seed: raw.u64_or("seed", settings.sampling.seed)?
+    }
+    check_sampling(sampling)?
+    if m.gg.is_empty() {
+        if !greedy(sampling) { fail Problem { message: "sampling requires a GGUF model" } }
+    } else {
+        m.gg[0].sampling = sampling
+        m.batch = m.gg[0].graph && settings.batch && greedy(sampling)
+    }
+    let count = raw.u64_or("max_tokens", raw.u64_or("max_completion_tokens", raw.u64_or("n_predict", settings.tokens)?)?)?
     if count > m.config.limit { fail Problem { message: "invalid token count" } }
     let ids = if dialog { api_chat(t, m.config, raw)? }
         else { with_bos(m.config, encode(t, raw.field("prompt")?.as_str()?)?, true) }
@@ -118,16 +142,20 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     let start = std.sys.Clock.now()
     let id = prefill(mut m, files, ids)?
     let first = std.sys.Clock.now()
+    let lookup = new_lookup(m.batch, ids)
     let bytes: Vec<u8> = []
     let n: u64 = 0
     while n < count && !stop(t, m.config, id) {
         bytes.append_copy(t.pieces[id])
         n += 1
-        if n < count { id = forward(mut m, files, id, true)? }
+        if n < count { id = advance(mut m, files, mut lookup, id, count-n)? }
     }
     if settings.stats { report(m, start, first, std.sys.Clock.now(), n) }
     let text = std.json.encode(std.text.from_utf8_lossy(bytes))
     let finish = if n == count { "length" } else { "stop" }
+    if route == "/completion" {
+        return "{\"content\":$text,\"tokens_predicted\":$n,\"tokens_evaluated\":${ids.len()},\"stop\":true}"
+    }
     let kind = if dialog { "chat.completion" } else { "text_completion" }
     let item = if dialog { "\"message\":{\"role\":\"assistant\",\"content\":$text}" } else { "\"text\":$text" }
     let usage = "{\"prompt_tokens\":${ids.len()},\"completion_tokens\":$n,\"total_tokens\":${ids.len()+n}}"
@@ -160,10 +188,11 @@ priv fn handle(fd: std.os.Fd, mut m: Model, files: [std.ReadMap], t: Tokenizer, 
     if req.method == "GET" && req.path == "/v1/models" {
         return r#"{"object":"list","data":[{"id":"colibri-blood","object":"model","owned_by":"local","created":0}]}"#
     }
-    if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions") {
+    if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions" &&
+       req.path != "/tokenize" && req.path != "/detokenize" && req.path != "/completion") {
         fail Problem { message: "unknown endpoint" }
     }
-    completion(mut m, files, t, settings, buf.view_of()[at+4..end], req.path == "/v1/chat/completions")?
+    completion(mut m, files, t, settings, buf.view_of()[at+4..end], req.path)?
 }
 
 priv fn serve(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings)

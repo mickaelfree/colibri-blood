@@ -37,6 +37,8 @@ def measure(args, label, reference, path):
             config.update(COLI_CUDA="1")
     else:
         command = [args.binary, "verify", args.model, args.ref, "--stats", "--backend", label]
+        if args.qwen and args.graph != "auto" and label != "cpu":
+            command += ["--graph", args.graph]
         if not args.qwen:
             command += ["--cache", str(args.cache)]
     before = time.monotonic()
@@ -77,10 +79,15 @@ def measure(args, label, reference, path):
     else:
         if proc.returncode not in (0, 1):
             raise RuntimeError(log[-800:])
+        if args.qwen and args.graph == "on" and label != "cpu" and f"Resident GPU graph: {label} " not in log:
+            raise RuntimeError(f"Resident {label} graph was not confirmed.\n{log[-500:]}")
         tokens = json.loads(proc.stdout)
         timing = re.search(r"prompt \+ decode (\d+) ms \| first (\d+) ms", log)
         total, first = (float(v) / 1000 for v in timing.groups())
-        rest = total - first
+        # Blood derives throughput from nanoseconds. Subtracting printed
+        # whole milliseconds introduces substantial error on fast GPUs.
+        speed = re.search(r"decode ([0-9.]+) tok/s", log)
+        rest = (len(tokens)-1) / float(speed[1]) if speed and float(speed[1]) else total - first
     if len(tokens) != len(reference) or rest <= 0 or first < 0:
         raise RuntimeError(f"invalid benchmark: {log[-500:]}")
     same = sum(a == b for a, b in zip(tokens, reference))
@@ -99,6 +106,8 @@ def main():
     parser.add_argument("--threads", type=int, default=8)
     parser.add_argument("--repeat", type=int, default=3)
     parser.add_argument("--qwen", action="store_true", help="use qwen36 with a GGUF and its --ref")
+    parser.add_argument("--graph", choices=("auto", "on", "off"), default="auto",
+                        help="force or disable Blood's resident graph on Qwen GPUs")
     parser.add_argument("--warm", action="store_true", help="touch all model pages before each run")
     parser.add_argument("--logs", type=Path)
     parser.add_argument("--engines", nargs="+", default=["c-cpu", "cpu"],

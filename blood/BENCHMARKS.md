@@ -1,91 +1,89 @@
-# Débit de Colibri Blood 0.2 face à Colibri C
+# Qwen sur RTX 2080 SUPER · Colibri Blood 0.3 et Colibri C
 
-Sur cet i9-9900K avec une RTX 2080 SUPER, Blood est plus rapide sur CPU pour OLMoE int8 avec les fichiers en cache. Pour Qwen3 et Qwen3.5 en GGUF, l’original décode beaucoup plus vite sur les trois moteurs. Le temps de lancement pèse davantage sur les réponses courtes.
+Sur une question en français avec 128 tokens générés, le décodage de Blood gagne **20 à 25 % sur CUDA** et **59 à 63 % sur Vulkan**. Sur la suite numérique, les quatre moteurs reproduisent la référence complète. Le débit varie avec les répétitions que le moteur peut proposer puis vérifier en parallèle.
 
-[Mesures individuelles et identifiants générés](tools/measurements.csv) · [Programme de mesure](tools/benchmark.py) · [Version C de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
+[96 mesures et identifiants générés](tools/qwen-0.3.csv) · [Programme de mesure](tools/benchmark.py) · [Références](tools/refs) · [Historique 0.2 avec CPU et OLMoE](BENCHMARKS-0.2.md)
 
-## OLMoE-1B-7B-0125-Instruct, int8
+## Lire les résultats
 
-Prompt de cinq tokens, douze tokens prédits. [Identifiants de référence de Colibri](../c/ref_olmoe_real.json).
+- La médiane porte sur trois lancements par case, en alternant l’ordre des moteurs. Les fichiers sont relus avant chaque passage. Le processus démarre à neuf pour chaque mesure sur la même machine, également utilisée par le bureau.
+- Le débit exclut le premier token. Le temps du premier token commence au traitement du prompt. Le processus entier inclut le chargement, la préparation des poids du graphe, la génération et la fermeture. Pour le C, le script estime le débit à partir de la vitesse totale et du délai du premier token arrondis par le programme. Blood mesure directement le temps de décodage avec une horloge en nanosecondes.
+- L’accord compte les identifiants identiques à la même position dans la continuation de référence de llama.cpp sur CPU. Une divergence précoce peut modifier toute la suite. Cette colonne ne mesure pas la qualité du texte. Les essais de dialogue et d’Apollo 11 comparent des générations de même longueur dont le contenu peut différer.
+- Les deux pilotes Blood ont donné les mêmes identifiants sur chaque essai. Les tests comparent aussi le graphe unitaire au graphe par quatre sur les trois prompts longs. Aucun token n’est accepté sans validation par le modèle.
 
-| Moteur | Décodage (tokens/s) | Premier token (s) | Prompt et génération (s) | Processus entier (s) | Tokens identiques |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Colibri C · CPU | 5,12 | 0,709 | 2,857 | 3,445 | 12/12 |
-| Blood · CPU | 7,65 | 0,598 | 2,038 | 2,409 | 12/12 |
-| Blood · CUDA | 6,68 | 0,986 | 2,632 | 3,178 | 12/12 |
-| Colibri C · Vulkan dense | 5,90 | 0,654 | 2,476 | 4,779 | 12/12 |
-| Blood · Vulkan | 4,81 | 1,385 | 3,663 | 4,188 | 12/12 |
-| Colibri C · Vulkan | 28,72 | 0,136 | 0,507 | 9,215 | 5/12 |
+## Résultats
 
-Le moteur C en CUDA demandait 7,18 Gio libres sur la carte et en trouvait 4,43. Son journal indique un retour au CPU. Aucune vitesse CUDA du C n’est donc annoncée pour ce modèle. Blood laisse les experts en RAM ou sur disque et transfère ceux qui sont sélectionnés.
+### Question en français
 
-Le mode Vulkan standard de l’original a changé de continuation au sixième token. La ligne « Vulkan dense » est une configuration distincte avec les projections denses sur carte et les experts sur CPU. Les réglages `COLI_VK_TIER=0` et `COLI_VK_CHAIN=0` rétablissent les douze tokens de référence sur cette machine. Blood utilise ses kernels Vulkan pour les projections et les experts. Ces placements différents influent sur les temps.
+| Modèle | API | C en tok/s | Blood en tok/s | Gain | Premier token C / Blood (ms) | Processus C / Blood (ms) | Accord avec llama.cpp C / Blood |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0,6B | CUDA | 309,5 | **386,7** | 25 % | 164 / 17 | 1117 / 637 | 30/128 · 31/128 |
+| Qwen3 0,6B | Vulkan | 227,1 | **370,5** | 63 % | 41 / 20 | 1723 / 710 | 68/128 · 31/128 |
+| Qwen3.5 0,8B | CUDA | 319,5 | **383,7** | 20 % | 149 / 16 | 1215 / 692 | 37/128 · 71/128 |
+| Qwen3.5 0,8B | Vulkan | 234,7 | **374,1** | 59 % | 21 / 19 | 1966 / 737 | 69/128 · 71/128 |
 
-## Qwen3.5 0,8B, GGUF Q4_K_M
+### Suite numérique
 
-[Poids Unsloth](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0) · [Référence](tools/refs/qwen3.5-0.8b-q4_k_m.json)
+| Modèle | API | C en tok/s | Blood en tok/s | Gain | Premier token C / Blood (ms) | Processus C / Blood (ms) | Accord avec llama.cpp C / Blood |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0,6B | CUDA | 324,7 | **522,1** | 61 % | 217 / 12 | 1497 / 647 | 128/128 · 128/128 |
+| Qwen3 0,6B | Vulkan | 243,8 | **475,9** | 95 % | 42 / 14 | 2053 / 680 | 128/128 · 128/128 |
+| Qwen3.5 0,8B | CUDA | 363,7 | **498,7** | 37 % | 173 / 14 | 1376 / 689 | 128/128 · 128/128 |
+| Qwen3.5 0,8B | Vulkan | 226,3 | **470,8** | 108 % | 23 / 15 | 2503 / 710 | 128/128 · 128/128 |
 
-| Moteur | Décodage (tokens/s) | Premier token (s) | Prompt et génération (s) | Processus entier (s) | Tokens identiques |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Colibri C · CPU | 14,17 | 0,071 | 1,154 | 1,962 | 16/16 |
-| Blood · CPU | 6,84 | 0,563 | 2,642 | 2,707 | 16/16 |
-| Colibri C · CUDA | 312,91 | 0,143 | 0,188 | 1,023 | 16/16 |
-| Blood · CUDA | 38,36 | 0,348 | 0,736 | 1,013 | 16/16 |
-| Colibri C · Vulkan | 227,83 | 0,023 | 0,088 | 1,832 | 16/16 |
-| Blood · Vulkan | 12,69 | 0,544 | 1,743 | 1,989 | 16/16 |
+### Capitale
 
-## Qwen3 0,6B, GGUF Q4_K_M
+| Modèle | API | C en tok/s | Blood en tok/s | Gain | Premier token C / Blood (ms) | Processus C / Blood (ms) | Accord avec llama.cpp C / Blood |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0,6B | CUDA | 282,3 | **524,7** | 86 % | 164 / 4 | 862 / 363 | 12/16 · 16/16 |
+| Qwen3 0,6B | Vulkan | 230,3 | **472,6** | 105 % | 36 / 5 | 1433 / 417 | 16/16 · 16/16 |
+| Qwen3.5 0,8B | CUDA | 362,5 | **458,4** | 26 % | 142 / 5 | 877 / 434 | 16/16 · 16/16 |
+| Qwen3.5 0,8B | Vulkan | 222,1 | **444,0** | 100 % | 23 / 5 | 1894 / 502 | 16/16 · 16/16 |
 
-[Poids Unsloth](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/tree/50968a4468ef4233ed78cd7c3de230dd1d61a56b) · [Référence](tools/refs/qwen3-0.6b-q4_k_m.json)
+### Apollo 11
 
-| Moteur | Décodage (tokens/s) | Premier token (s) | Prompt et génération (s) | Processus entier (s) | Tokens identiques |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Colibri C · CPU | 46,62 | 0,032 | 0,348 | 0,635 | 16/16 |
-| Blood · CPU | 17,40 | 0,215 | 1,054 | 1,085 | 16/16 |
-| Colibri C · CUDA | 304,30 | 0,124 | 0,175 | 0,708 | 12/16 |
-| Blood · CUDA | 115,38 | 0,129 | 0,259 | 0,457 | 16/16 |
-| Colibri C · Vulkan | 239,85 | 0,036 | 0,099 | 1,291 | 16/16 |
-| Blood · Vulkan | 33,04 | 0,273 | 0,729 | 0,921 | 16/16 |
+| Modèle | API | C en tok/s | Blood en tok/s | Gain | Premier token C / Blood (ms) | Processus C / Blood (ms) | Accord avec llama.cpp C / Blood |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Qwen3 0,6B | CUDA | 313,3 | **444,6** | 42 % | 166 / 9 | 1162 / 600 | 28/128 · 29/128 |
+| Qwen3 0,6B | Vulkan | 231,4 | **428,1** | 85 % | 38 / 13 | 1796 / 687 | 28/128 · 29/128 |
+| Qwen3.5 0,8B | CUDA | 606,3 | **874,0** | 44 % | 146 / 12 | 1100 / 539 | 12/128 · 12/128 |
+| Qwen3.5 0,8B | Vulkan | 228,9 | **772,6** | 238 % | 24 / 13 | 2342 / 607 | 19/128 · 12/128 |
 
-La configuration CUDA de Colibri C sur Qwen3 a fait diverger la suite générée. Un taux d’accord sur un court prompt vérifie une exécution particulière. Il ne mesure pas la qualité du modèle.
+Le test Apollo 11 sur Qwen3.5 est un cas très répétitif. Les 128 tokens de Blood sont identiques à ceux du C CUDA et le moteur profite souvent de trois prédictions confirmées d’un coup. Les 874 tokens/s de ce test ne représentent pas un débit de dialogue habituel.
 
-## Conditions de mesure
+## Protocole
 
-- Linux x86-64, Intel Core i9-9900K, 8 cœurs et 16 threads matériels, 31 Gio de RAM utilisable, NVIDIA GeForce RTX 2080 SUPER de 8 Gio. Blood 0.0.26 et Clang 22. Le C utilise GCC avec les options optimisées du Makefile, OpenMP avec 8 threads. La machine exécutait aussi d’autres applications.
-- Le programme lance les moteurs en série et inverse l’ordre au deuxième passage. Chaque case est la médiane de trois mesures, avec un nouveau processus à chaque fois. Le mode Vulkan standard d’OLMoE a été mesuré dans une série séparée. Les poids sont identiques entre C et Blood pour chaque modèle. `--warm` touche chaque page avant le chronomètre. Le système peut encore libérer des pages.
-- La commande utilise les identifiants de « The capital of France is » et le décodage glouton. Le délai du premier token commence quand le moteur traite le prompt. La vitesse de décodage divise les 11 ou 15 tokens suivants par leur durée. La durée du processus inclut ouverture du modèle, initialisation du pilote, inférence et fermeture. Ces tests numériques excluent la construction du tokenizer et la mise en forme du dialogue.
-- Pour OLMoE, le programme ajoute [trois lignes de chronométrage](tools/measure.patch) dans une copie de `olmoe.c`. Les fichiers C du dépôt restent intacts. Pour Qwen, il utilise les durées arrondies rapportées par `qwen36` sans modification. Les références Qwen ont été obtenues avec llama.cpp à température nulle sur CPU. Les options de calcul de l’original, dont la recherche de préfixes répétitifs, restent celles du moteur en mode référence.
-- Le débit des petites générations varie avec les accès disque et la charge. Une requête texte OLMoE avec le lanceur local, après utilisation d’autres modèles, a attendu 23,3 s pour le premier token. Ce chiffre illustre un autre usage avec un prompt de dialogue et des pages à relire. Les médianes ci-dessus ne prédisent donc pas le premier démarrage après un redémarrage.
-- Les modules GPU de Blood exécutent des projections séparées. La récurrence, le calcul d’attention, le routage et la sélection du token s’effectuent en Blood sur CPU. Les journaux du C montrent que son moteur Qwen conserve davantage d’opérations sur la carte. Les allers-retours entre CPU et GPU restent à optimiser dans Blood.
+Linux x86-64, Intel Core i9-9900K, 31 Gio de RAM, NVIDIA GeForce RTX 2080 SUPER de 8 Gio, Blood 0.0.26 et Clang 22. Le [C de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca) utilise son exécutable `qwen36` sans modification avec ses optimisations de décodage par défaut et huit threads OpenMP. Le script contrôle l’activité GPU des deux programmes. Les références sont des identifiants figés pour une génération gloutonne, sans arrêt anticipé sur EOS.
+
+| Jeu | Prompt | Nouveaux tokens |
+| --- | --- | ---: |
+| `dialog` | « Explique simplement pourquoi le ciel est bleu et donne un exemple. » avec les marqueurs utilisateur et assistant Qwen | 128 |
+| `series` | `1, 2, 3, 4, 5, 6,` | 128 |
+| `short` | `The capital of France is` | 16 |
+| `long` | `In 1969, the first astronaut to walk on the Moon was` | 128 |
+
+| Poids GGUF Q4_K_M | SHA-256 |
+| --- | --- |
+| [Qwen3 0,6B](https://huggingface.co/unsloth/Qwen3-0.6B-GGUF/tree/50968a4468ef4233ed78cd7c3de230dd1d61a56b) | `ac2d97712095a558e31573f62f466a3f9d93990898b0ec79d7c974c1780d524a` |
+| [Qwen3.5 0,8B](https://huggingface.co/unsloth/Qwen3.5-0.8B-GGUF/tree/6ab461498e2023f6e3c1baea90a8f0fe38ab64d0) | `bd258782e35f7f458f8aced1adc053e6e92e89bc735ba3be89d38a06121dc517` |
 
 ## Reproduire les mesures
 
-Depuis la racine du fork sur Linux, indique les chemins des trois modèles. La compilation GPU suppose que les outils CUDA et Vulkan sont installés. Ajuste la cible CUDA à ta carte.
+À la racine du fork, définis les chemins vers les deux fichiers locaux et adapte `CUDA_ARCH` à la carte. Pour chaque lancement, `benchmark.py` affiche les médianes et retourne un code non nul en cas de divergence avec la référence. Les commandes ci-dessous sont indépendantes.
 
 ```sh
-export OLMOE=/chemin/olmoe-int8
-export Q35=/chemin/Qwen3.5-0.8B-Q4_K_M.gguf
 export Q3=/chemin/Qwen3-0.6B-Q4_K_M.gguf
+export Q35=/chemin/Qwen3.5-0.8B-Q4_K_M.gguf
 ./build-blood.sh cuda vulkan
 bench=$(mktemp -d)
-mkdir "$bench/cpu" "$bench/gpu"
-for dir in "$bench/cpu" "$bench/gpu"; do
-  git archive HEAD:c | tar xf - -C "$dir"
-  patch -d "$dir" -p1 < blood/tools/measure.patch
-done
-make -C "$bench/cpu" -j2 olmoe qwen36
-make -C "$bench/gpu" -j2 olmoe qwen36 CUDA=1 CUDA_ARCH=sm_75 VK=1
-python3 blood/tools/benchmark.py ./dist-blood/colibri-blood "$OLMOE" --warm \
-  --cpu "$bench/cpu/olmoe" --gpu "$bench/gpu/olmoe" \
-  --engines c-cpu cpu cuda vulkan c-vulkan-dense --logs "$bench/olmoe"
-python3 blood/tools/benchmark.py ./dist-blood/colibri-blood "$Q35" --warm --qwen \
-  --cpu "$bench/cpu/qwen36" --gpu "$bench/gpu/qwen36" \
-  --ref blood/tools/refs/qwen3.5-0.8b-q4_k_m.json \
-  --engines c-cpu cpu c-cuda cuda c-vulkan vulkan --logs "$bench/q35"
-python3 blood/tools/benchmark.py ./dist-blood/colibri-blood "$Q3" --warm --qwen \
-  --cpu "$bench/cpu/qwen36" --gpu "$bench/gpu/qwen36" \
-  --ref blood/tools/refs/qwen3-0.6b-q4_k_m.json \
-  --engines c-cpu cpu c-cuda cuda c-vulkan vulkan --logs "$bench/q3"
+git archive HEAD:c | tar xf - -C "$bench"
+make -C "$bench" -j2 qwen36 CUDA=1 CUDA_ARCH=sm_75 VK=1
+python3 blood/tools/benchmark.py ./dist-blood/colibri-blood "$Q3" --qwen --warm --graph on \
+  --gpu "$bench/qwen36" --engines c-cuda cuda c-vulkan vulkan \
+  --ref blood/tools/refs/qwen3-0.6b-q4_k_m-dialog.json --logs "$bench/dialog-q3"
+python3 blood/tools/benchmark.py ./dist-blood/colibri-blood "$Q35" --qwen --warm --graph on \
+  --gpu "$bench/qwen36" --engines c-cuda cuda c-vulkan vulkan \
+  --ref blood/tools/refs/qwen3.5-0.8b-q4_k_m-dialog.json --logs "$bench/dialog-q35"
 ```
 
-Pour isoler le mode Vulkan standard du C sur OLMoE, remplace la liste des moteurs de la première commande par `--engines c-vulkan`. Si une continuation diverge, le programme affiche les mesures puis renvoie un code d’erreur. Les journaux détaillés permettent de vérifier le moteur réellement actif.
+Remplace le suffixe `-dialog` par `-series`, `-long` ou supprime le suffixe pour la référence courte. Les tests de [non-régression](tools/graph_smoke.py) vérifient en plus les sorties du mode classique, le respect du budget mémoire et l’égalité des sorties avec et sans regroupement.

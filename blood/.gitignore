@@ -12,3 +12,4 @@
 /gpu/.build/
 /libcolibri_*.so
 __pycache__/
+/llama-blood

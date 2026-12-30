@@ -1,4 +1,5 @@
 #include "api.h"
+#include "graph.h"
 #include <vulkan/vulkan.h>
 
 static const uint32_t shader[] =
@@ -30,6 +31,8 @@ typedef struct {
     VkDescriptorPool descriptors;
     VkDescriptorSet set;
     buffer staging, scratch;
+    int graph_supported;
+    struct vk_graph *graph;
 } context;
 
 typedef struct { uint32_t cols, rows, inner, mode; } operation;
@@ -102,6 +105,16 @@ static int choose_device(context *c, char *error) {
     }
     if (!selected) GPU_ERROR("no Vulkan GPU with a compute queue");
     vkGetPhysicalDeviceMemoryProperties(selected, &c->memory);
+    VkPhysicalDeviceProperties props;
+    vkGetPhysicalDeviceProperties(selected, &props);
+    if (c->graph_supported && props.apiVersion >= VK_API_VERSION_1_1) {
+        VkPhysicalDeviceSubgroupProperties sub = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+        VkPhysicalDeviceProperties2 details = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sub };
+        vkGetPhysicalDeviceProperties2(selected, &details);
+        const uint32_t ops = VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT;
+        c->graph_supported = sub.subgroupSize == 32 && (sub.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT)
+            && (sub.supportedOperations & ops) == ops && c->limits.maxComputeSharedMemorySize >= 4100 * 4;
+    } else c->graph_supported = 0;
     float priority = 1.0f;
     VkDeviceQueueCreateInfo queue = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, .queueFamilyIndex = family,
@@ -130,7 +143,14 @@ static int create(void **state, char *error) {
     context *c = calloc(1, sizeof(*c));
     if (!c) GPU_ERROR("Vulkan host memory allocation failed");
     *state = c;
-    VkInstanceCreateInfo instance = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO };
+    uint32_t version = VK_API_VERSION_1_0;
+    PFN_vkEnumerateInstanceVersion enumerate = (PFN_vkEnumerateInstanceVersion)
+        vkGetInstanceProcAddr(NULL, "vkEnumerateInstanceVersion");
+    if (enumerate) VK(enumerate(&version));
+    c->graph_supported = version >= VK_API_VERSION_1_1;
+    VkApplicationInfo app = { .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
+        .apiVersion = c->graph_supported ? VK_API_VERSION_1_1 : VK_API_VERSION_1_0 };
+    VkInstanceCreateInfo instance = { .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO, .pApplicationInfo = &app };
     VK(vkCreateInstance(&instance, NULL, &c->instance));
     if (choose_device(c, error)) return -1;
 
@@ -146,7 +166,7 @@ static int create(void **state, char *error) {
         .bindingCount = 2, .pBindings = entries
     };
     VK(vkCreateDescriptorSetLayout(c->device, &bindings, NULL, &c->bindings));
-    VkPushConstantRange parameters = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(operation) };
+    VkPushConstantRange parameters = { VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(graph_op) };
     VkPipelineLayoutCreateInfo layout = {
         .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
         .setLayoutCount = 1, .pSetLayouts = &c->bindings,
@@ -178,7 +198,7 @@ static int create(void **state, char *error) {
         .descriptorPool = c->descriptors, .descriptorSetCount = 1, .pSetLayouts = &c->bindings
     };
     VK(vkAllocateDescriptorSets(c->device, &alloc, &c->set));
-    return allocate(c, &c->staging, 8u << 20, 1, error);
+    return allocate(c, &c->staging, GRAPH_TILE, 1, error);
 }
 
 static void destroy(void *state) {
@@ -219,12 +239,12 @@ static int finish(context *c, char *error) {
     return 0;
 }
 
-static void barrier(context *c, VkPipelineStageFlags src, VkAccessFlags writes,
+static void barrier(VkCommandBuffer cmd, VkPipelineStageFlags src, VkAccessFlags writes,
                     VkPipelineStageFlags dst, VkAccessFlags reads) {
     VkMemoryBarrier memory = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = writes, .dstAccessMask = reads
     };
-    vkCmdPipelineBarrier(c->cmd, src, dst, 0, 1, &memory, 0, NULL, 0, NULL);
+    vkCmdPipelineBarrier(cmd, src, dst, 0, 1, &memory, 0, NULL, 0, NULL);
 }
 
 static int upload(void *state, void **handle, const void *data, size_t bytes,
@@ -270,15 +290,9 @@ static void dispatch(context *c, operation op) {
     vkCmdDispatch(c->cmd, width, (groups + width - 1) / width, 1);
 }
 
-static int run(void *state, void *handle, const float *x, float *y, unsigned cols,
-               unsigned rows, unsigned inner, unsigned dtype, char *error) {
-    context *c = state;
-    buffer *b = handle;
-    size_t input = cols * sizeof(float), output = rows * sizeof(float);
-    if (allocate(c, &c->scratch, input + output + inner * sizeof(float), 0, error) ||
-        allocate(c, &c->staging, input > output ? input : output, 1, error)) return -1;
+static void bind_buffers(context *c, buffer *b, buffer *scratch) {
     VkDescriptorBufferInfo info[] = {
-        { b->handle, 0, b->size }, { c->scratch.handle, 0, c->scratch.size }
+        { b->handle, 0, b->size }, { scratch->handle, 0, scratch->size }
     };
     VkWriteDescriptorSet writes[2];
     for (uint32_t i = 0; i < 2; i++) {
@@ -289,25 +303,35 @@ static int run(void *state, void *handle, const float *x, float *y, unsigned col
         };
     }
     vkUpdateDescriptorSets(c->device, 2, writes, 0, NULL);
+}
+
+static int run(void *state, void *handle, const float *x, float *y, unsigned cols,
+               unsigned rows, unsigned inner, unsigned dtype, char *error) {
+    context *c = state;
+    buffer *b = handle;
+    size_t input = cols * sizeof(float), output = rows * sizeof(float);
+    if (allocate(c, &c->scratch, input + output + inner * sizeof(float), 0, error) ||
+        allocate(c, &c->staging, input > output ? input : output, 1, error)) return -1;
+    bind_buffers(c, b, &c->scratch);
     memcpy(c->staging.map, x, input);
     if (begin(c, error)) return -1;
     VkBufferCopy in = { 0, 0, input }, out = { input, 0, output };
     vkCmdCopyBuffer(c->cmd, c->staging.handle, c->scratch.handle, 1, &in);
     // This also makes preceding weight uploads on this queue visible.
-    barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+    barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     vkCmdBindPipeline(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipeline);
     vkCmdBindDescriptorSets(c->cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->layout, 0, 1, &c->set, 0, NULL);
     if (inner) {
         dispatch(c, (operation){ cols, rows, inner, 1 });
-        barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+        barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
     }
     dispatch(c, (operation){ cols, rows, inner, inner ? 2 : dtype });
-    barrier(c, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+    barrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
             VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
     vkCmdCopyBuffer(c->cmd, c->scratch.handle, c->staging.handle, 1, &out);
-    barrier(c, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
+    barrier(c->cmd, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT,
             VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_HOST_READ_BIT);
     if (finish(c, error)) return -1;
     memcpy(y, c->staging.map, output);
@@ -318,3 +342,5 @@ const gpu_api *colibri_gpu_v2(void) {
     static const gpu_api api = { create, destroy, upload, release, run };
     return &api;
 }
+
+#include "vulkan_graph.inc"

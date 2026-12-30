@@ -4,6 +4,7 @@ namespace colibri
 priv enum GgSplit { Gpt2, Qwen, Llama3, Tekken, SentencePiece }
 
 priv struct GgEncoding {
+    zephyr: bool = false,
     split: GgSplit, prefix: bool, upper: Vec<u32>, both: Vec<u32>,
     ids: Map<str, u64>, scores: Vec<f32>, extras: Vec<Vec<u64>>
 }
@@ -78,7 +79,9 @@ priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.js
     for id in 0..n {
         let name = g.tokens[id]
         let kind: u32 = if g.kinds.is_empty() { 1 } else { g.kinds[id] }
-        if kind == 5 { continue }
+        // Older SentencePiece GGUFs (including stories15M) retain an
+        // empty normal token. Keep its index without matching empty input.
+        if kind == 5 || (sp && kind == 1 && name.is_empty()) { continue }
         if name.is_empty() || ids.contains(name) || kind > 6 {
             fail Problem { message: "invalid GGUF vocabulary entry $id" }
         }
@@ -105,7 +108,9 @@ priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.js
         }
         if !sp || kind <= 1 { ids.insert(name.clone(), id) }
     }
-    let spec = GgEncoding { split, prefix: g.flags.get("tokenizer.ggml.add_space_prefix") ?? sp,
+    let template = g.strings.get("tokenizer.chat_template") ?? ""
+    let zephyr = g.arch == "llama" && template.contains("<|user|>") && template.contains("<|assistant|>")
+    let spec = GgEncoding { split, zephyr, prefix: g.flags.get("tokenizer.ggml.add_space_prefix") ?? sp,
         upper: [], both: [], ids: Map.new(), scores: [], extras: move extras }
     if split == .Tekken {
         spec.upper = std.json.decode(TEKKEN_UPPER)?

@@ -1,0 +1,86 @@
+namespace colibri
+
+@derive(Copy)
+priv struct Sampling {
+    temperature: f32 = 0.0, k: u64 = 40, p: f32 = 1.0, seed: u64 = 42
+}
+
+priv fn check_sampling(s: Sampling) fails { Problem } {
+    if !s.temperature.is_finite() || s.temperature < 0.0 || s.temperature > 100.0 ||
+       !s.p.is_finite() || s.p <= 0.0 || s.p > 1.0 || s.k < 1 || s.k > 1024 {
+        fail Problem { message: "expected temperature 0..100, top-k 1..1024, top-p in (0,1]" }
+    }
+}
+
+priv fn greedy(s: Sampling) -> bool { s.temperature == 0.0 || s.k == 1 }
+
+// Keep the top k in descending logit order. Ties keep the lower token ID.
+// Apply temperature and then nucleus truncation. All random state belongs to
+// this conversation. The generator is independent of CPU and GPU runtimes.
+priv fn sample(mut s: Sampling, logits: [f32]) -> u64 fails { Problem } {
+    if logits.is_empty() { fail Problem { message: "empty vocabulary" } }
+    if greedy(s) { return argmax(logits)? }
+    check_sampling(s)?
+    let k = std.num.min(s.k, logits.len())
+    let top = Vec.with_capacity<Route>(k)
+    for i in 0..logits.len() {
+        let v = logits[i]
+        if !v.is_finite() { fail Problem { message: "non-finite sample logit" } }
+        if top.len() == k && v <= top[k-1].prob { continue }
+        if top.len() < k { top.push(Route { id: i, prob: v }) }
+        let j = top.len()-1
+        while j > 0 && top[j-1].prob < v {
+            top[j] = top[j-1]
+            j -= 1
+        }
+        top[j] = Route { id: i, prob: v }
+    }
+    let peak = top[0].prob
+    let sum: f32 = 0.0
+    for i in 0..k {
+        let weight = std.f32.exp((top[i].prob - peak) / s.temperature)
+        top[i].prob = weight
+        sum += weight
+    }
+    let mass: f32 = 0.0
+    let n: u64 = 0
+    while n < k && mass < s.p * sum {
+        mass += top[n].prob
+        n += 1
+    }
+    // Park-Miller with a nonzero state. Intermediate products fit in u64.
+    s.seed = (s.seed % 2147483647) * 48271 % 2147483647
+    if s.seed == 0 { s.seed = 48271 }
+    let draw = (s.seed.to_f64() / 2147483647.0) * mass.to_f64()
+    for i in 0..n {
+        draw -= top[i].prob.to_f64()
+        if draw < 0.0 { return top[i].id }
+    }
+    top[n-1].id
+}
+
+test "sampling bounds, stable ties, prefix mass and repeatable draws" {
+    let bad = Sampling { p: 0.0 }
+    assert (try check_sampling(bad)).is_err()
+    let s = Sampling {}
+    assert sample(mut s, [2.0, 3.0, 3.0])? == 1
+    s.temperature = 0.9
+    s.p = 0.4
+    assert sample(mut s, [2.0, 3.0, 3.0])? == 1
+    s.k = 2
+    s.p = 1.0
+    let other = s
+    for _ in 0..64 {
+        let a = sample(mut s, [1.0, 5.0, 5.0])?
+        assert a != 0
+        assert a == sample(mut other, [1.0, 5.0, 5.0])?
+    }
+}
+
+test "lookup uses earlier tokens only and supports overlapping suffixes" {
+    assert repeat_distance([9, 8, 7]) == 0
+    assert repeat_distance([1, 2, 3, 5, 1, 2, 3]) == 4
+    assert repeat_distance([4, 4, 4, 4]) == 1
+    assert repeat_distance([9, 1, 7, 9, 1, 3, 9]) == 3
+    assert repeat_distance([9, 1, 7, 9, 2, 3, 9]) == 0
+}

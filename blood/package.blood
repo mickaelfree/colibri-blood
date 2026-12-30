@@ -1,11 +1,11 @@
 Package {
     name: "colibri"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "colibri.main"
     deps: [Dep { name: "gguf", source: .Blood }]
     toolchain: "0.0.26"
     ffi: Ffi {
-        symbols: ["colibri_gpu_open", "colibri_gpu_close", "colibri_gpu_dense", "colibri_gpu_expert", "colibri_gpu_packed"]
+        symbols: ["colibri_gpu_open", "colibri_gpu_close", "colibri_gpu_dense", "colibri_gpu_expert", "colibri_gpu_packed", "colibri_graph_clear", "colibri_graph_begin", "colibri_graph_put", "colibri_graph_record", "colibri_graph_step", "colibri_graph_logits"]
         linux: Link { c_sources: ["gpu/loader.c"], libs: ["dl"] }
     }
 }

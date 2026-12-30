@@ -1,0 +1,100 @@
+namespace colibri
+
+// Only known tokens are candidates. A match never bypasses the model.
+// A new lookup is local to one request or one chat turn.
+priv struct Lookup {
+    seen: Vec<u64> = [], ready: Vec<u64> = [], cursor: u64 = 0, cooldown: u64 = 0
+}
+
+priv fn new_lookup(active: bool, prompt: [u64]) -> Lookup {
+    let lookup = Lookup {}
+    if active { for id in prompt { lookup.seen.push(id) } }
+    move lookup
+}
+
+priv fn repeat_distance(ids: [u64]) -> u64 {
+    let n = ids.len()
+    if n < 4 { return 0 }
+    let distance: u64 = 0
+    let best: u64 = 2
+    let recent: u64 = 0
+    let previous: u64 = 0
+    for gap in 1..std.num.min(n, 513) {
+        if ids[n-1] != ids[n-1-gap] { continue }
+        if recent == 0 { recent = gap }
+        else if previous == 0 { previous = gap }
+        let length: u64 = 1
+        while length < 16 && length + gap < n && ids[n-1-length] == ids[n-1-length-gap] {
+            length += 1
+        }
+        if length > best {
+            distance = gap
+            best = length
+            if best == 16 { break }
+        }
+    }
+    // A one-token suffix is useful for structured text when both recent
+    // occurrences share the same continuation. Verify it like any draft.
+    if distance == 0 && previous != 0 && ids[n-recent] == ids[n-previous] { return recent }
+    distance
+}
+
+priv fn gpu_four(m: Model, files: [std.ReadMap], ids: [u64], predict: bool) -> Vec<u64>
+    needs { Gpu } fails { Problem } {
+    let c = m.config
+    if ids.len() != 4 || m.position+4 > c.limit { fail Problem { message: "invalid GPU batch" } }
+    let t = gg_tensor(m.gg[0].file, "token_embd.weight", [c.dim, c.vocab])?
+    let stride = gg_bytes(t.dtype, c.dim)?
+    let x = Vec.with_capacity<f32>(4 * c.dim)
+    for id in ids {
+        if id >= c.vocab { fail Problem { message: "token outside vocabulary" } }
+        let row = mapped(files, t.file, t.offset + stride * id, stride)?
+        x.append_copy(gg_decode(row, t.dtype, c.dim)?)
+    }
+    let answers: [u32; 4] = [0,0,0,0]
+    let error = std.bytes.Bytes.zeroed(256)
+    if Gpu.step(m.device, x, m.position, if predict { 1 } else { 0 }, mut answers, mut error) != 0 {
+        fail gpu_error(error)
+    }
+    let result: Vec<u64> = []
+    for id in answers {
+        if id.to_u64() >= c.vocab { fail Problem { message: "invalid token in GPU batch" } }
+        result.push(id.to_u64())
+    }
+    move result
+}
+
+priv fn advance(mut m: Model, files: [std.ReadMap], mut lookup: Lookup, token: u64, remaining: u64)
+    -> u64 needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    if !m.batch { return forward(mut m, files, token, true)? }
+    lookup.seen.push(token)
+    if lookup.cursor < lookup.ready.len() {
+        let next = lookup.ready[lookup.cursor]
+        lookup.cursor += 1
+        m.position += 1
+        return next
+    }
+    if lookup.cooldown != 0 {
+        lookup.cooldown -= 1
+    } else if remaining >= 2 && m.position + 4 <= m.config.limit {
+        let gap = repeat_distance(lookup.seen)
+        if gap != 0 {
+            let draft: Vec<u64> = [token]
+            let start = lookup.seen.len() - gap
+            for i in 0..3 { draft.push(lookup.seen[start + i%gap]) }
+            let actual = gpu_four(m, files, draft, true)?
+            lookup.ready.clear()
+            lookup.cursor = 0
+            // Commit the input now. Advance the position for each verified
+            // draft only when consumed, so an early stop also rolls back.
+            m.position += 1
+            for i in 1..4 {
+                if draft[i] != actual[i-1] { break }
+                lookup.ready.push(actual[i])
+            }
+            if lookup.ready.is_empty() { lookup.cooldown = 4 }
+            return actual[0]
+        }
+    }
+    forward(mut m, files, token, true)?
+}

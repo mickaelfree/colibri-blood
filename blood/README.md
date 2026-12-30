@@ -1,10 +1,10 @@
-# Colibri Blood 0.2
+# Colibri Blood 0.3
 
 Le moteur s’exécute en local. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) gère les formats de fichiers, la tokenisation, l’attention, le routage, la récurrence, les caches, la génération, le serveur local et le dialogue avec GTK 4. Le binaire fonctionne hors ligne avec des poids locaux. Le CPU utilise les primitives SIMD et un groupe de tâches Blood. Aucun appel au moteur Colibri C, à llama.cpp ou à Python pendant l’inférence.
 
 Le chargement dynamique Linux passe par [loader.c](gpu/loader.c). Les projections sur carte graphique utilisent les kernels [CUDA C++](gpu/cuda.cu) ou [GLSL](gpu/kernel.comp) avec une liaison [Vulkan en C](gpu/vulkan.c). GTK 4 est lié directement par FFI. Les sources du projet initial restent disponibles dans le fork.
 
-[Interface graphique](../blood-desktop/README.md) · [Mesures CPU, CUDA et Vulkan](BENCHMARKS.md) · [Colibri de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
+[Llama Blood](LLAMA.md) · [Interface graphique](../blood-desktop/README.md) · [Mesures CPU, CUDA et Vulkan](BENCHMARKS.md) · [Colibri de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
 
 ## Démarrer sous Linux
 
@@ -14,7 +14,7 @@ Depuis la racine du fork sur la branche `blood`, la première commande compile l
 
 ```sh
 ./build-blood.sh
-./build-blood.sh cuda vulkan desktop
+./build-blood.sh cuda vulkan desktop llama
 ./dist-blood/colibri-gui
 ./dist-blood/colibri-gui /chemin/modele.gguf cuda
 cd dist-blood
@@ -33,6 +33,7 @@ cd dist-blood
 | --- | --- |
 | Répertoire OLMoE int8 au format fusionné de Colibri | OLMoE-1B-7B-0125-Instruct complet sur CPU, CUDA et Vulkan |
 | GGUF `qwen3`, `qwen35` | Qwen3 0,6B et Qwen3.5 0,8B Q4_K_M sur les trois moteurs, y compris les couches Gated DeltaNet de Qwen3.5 |
+| GGUF `llama` dense | TinyLlama 1.1B Chat Q4_K_M et Stories15M en Q4_0 et Q8_0 sur CPU, CUDA et Vulkan |
 | GGUF `gemma3`, `mistral3`, `qwen2` | Gemma 3 4B IT, Ministral 3B Instruct 2512 et Qwen2.5 7B Instruct 1M Q4_K_M en CUDA et Vulkan |
 | GGUF `llama`, `olmoe`, `qwen3moe`, `qwen35moe` | Modèles synthétiques répartis sur deux fichiers avec un calcul de référence NumPy. Le test Qwen3.5 MoE couvre l’attention complète et l’expert partagé. La variante Llama couvre le routage de type Mixtral. |
 
@@ -40,7 +41,7 @@ Le lecteur accepte les GGUF v2/v3 little-endian avec un en-tête de 64 Mio maxim
 
 `info` inspecte l’index. L’inférence vérifie aussi la géométrie des tenseurs et le tokenizer. Un nom de famille compatible ne garantit pas la prise en charge de chaque variante ou quantification. Les gabarits de chat sont écrits par famille, sans exécution du Jinja du modèle. Pour contrôler exactement l’entrée, utilise `ids` ou `generate`.
 
-Ce portage traite le texte, une séquence à la fois, avec un contexte maximal de 4 096 tokens et un décodage glouton. Les autres moteurs du dépôt, dont DeepSeek, GLM et les modèles multimodaux, la génération spéculative, le multi-GPU et la gestion du catalogue de téléchargements de l’application d’origine restent à porter.
+Ce portage traite le texte, une séquence à la fois, avec un contexte maximal de 4 096 tokens et un décodage glouton par défaut. Les autres moteurs du dépôt, dont DeepSeek, GLM et les modèles multimodaux, les têtes MTP, le multi-GPU et la gestion du catalogue de téléchargements de l’application d’origine restent à porter.
 
 ## Convertir OLMoE depuis Hugging Face
 
@@ -73,7 +74,7 @@ Pour une complétion brute, utilise `generate`. Pour examiner les identifiants a
 ./colibri-blood ids ./olmoe-int8 '[510,5347,273,6181,310]' --tokens 12
 ```
 
-Le décodage choisit le token le plus probable. Les commandes texte s’arrêtent sur les tokens spéciaux. `ids` et `verify` produisent un nombre fixe de tokens pour permettre les comparaisons. La fenêtre compte au maximum 4 096 tokens, historique, prompt et génération demandée compris. `encode` renvoie les identifiants sans préfixe automatique. Pour `generate`, le moteur ajoute le BOS si le modèle GGUF le demande.
+Par défaut, le décodage choisit le token le plus probable. Sur GGUF, ajoute `--temp 0.7 --top-k 40 --top-p 0.9 --seed 42` pour échantillonner. Les commandes texte s’arrêtent sur les tokens spéciaux. `ids` et `verify` produisent un nombre fixe de tokens pour permettre les comparaisons. La fenêtre compte au maximum 4 096 tokens, historique, prompt et génération demandée compris. `encode` renvoie les identifiants sans préfixe automatique. Pour `generate`, le moteur ajoute le BOS si le modèle GGUF le demande.
 
 ## API locale
 
@@ -89,13 +90,20 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"colibri-blood","messages":[{"role":"user","content":"Bonjour !"}],"max_tokens":32,"temperature":0}'
 ```
 
-Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `POST /v1/completions` et `POST /v1/chat/completions`. Il conserve les poids et réinitialise le contexte à chaque requête. Le client renvoie l’historique des messages texte. Un premier message système éventuel est intégré au début du premier message utilisateur. Le serveur fournit un sous-ensemble de l’API OpenAI, sans authentification ni TLS, réservé à la boucle locale. Il répond en une fois, avec `stream=false`, `n=1` et `temperature=0`. La taille maximale du corps JSON est de 128 Kio. Les requêtes avec `Origin` ou un corps découpé en blocs sont refusées.
+Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `POST /v1/completions` et `POST /v1/chat/completions`. Il conserve les poids et réinitialise le contexte à chaque requête. Le client renvoie l’historique des messages texte. Un premier message système éventuel est intégré au début du premier message utilisateur. Le serveur fournit un sous-ensemble de l’API OpenAI, sans authentification ni TLS, réservé à la boucle locale. Il répond en une fois, avec `stream=false` et `n=1`. Les GGUF acceptent aussi `temperature`, `top_k`, `top_p` et `seed`. Voir les [routes compatibles avec llama.cpp](LLAMA.md). La taille maximale du corps JSON est de 128 Kio. Les requêtes avec `Origin` ou un corps découpé en blocs sont refusées.
 
 ## Mémoire et débit
 
 Pour OLMoE int8, les poids des experts et les lignes d’embedding sont lus via des fichiers mappés. Le système gère les pages en RAM. `--cache 4` réserve jusqu’à quatre emplacements par couche pour les échelles et les experts sur GPU, soit environ 385 Mio de poids d’experts sur la carte pour le modèle 0125. Les projections denses et le cache KV sont comptés séparément. Le compteur de cache mesure les emplacements du moteur, sans mesurer les lectures physiques sur disque.
 
-Pour les GGUF, `--gpu-mib 2560` fixe le seuil de position dans les fichiers en dessous duquel les matrices denses admissibles restent en VRAM. Les autres poids transitent par tranches. Ce seuil exclut les tampons, le contexte du pilote et les allocations temporaires. Réduis-le si la mémoire vidéo est limitée. Les experts GGUF sont lus à la demande.
+Avec `--backend cuda` ou `--backend vulkan`, le moteur essaie automatiquement de charger les Qwen3, Qwen3.5 et Llama denses dans un graphe résident. [Blood](graph.blood) vérifie les formes, choisit les opérations et fusionne les projections contiguës. Les [kernels communs](gpu/kernels.inc) traitent les blocs Q4_K, Q5_K et Q6_K en gardant leurs codes quantifiés. Les autres formats acceptés sont convertis en F32 sur ce chemin. Le cache KV, la convolution et les états de DeltaNet restent sur la carte. Pour le décodage glouton, seuls les identifiants prédits reviennent au processeur.
+
+- `--graph on` exige le graphe. `--graph off` force les projections séparées. `--graph auto` utilise ces projections quand la géométrie, le pilote ou la mémoire empêchent le chargement. `--stats` indique le chemin choisi.
+- `--batch 4` traite le prompt par groupes de quatre et recherche des suites déjà vues. Le modèle vérifie les propositions et garde uniquement le préfixe confirmé. `--batch 1` désactive ces deux optimisations. L’échantillonnage utilise le mode unitaire.
+- Le graphe Vulkan exige Vulkan 1.1, des sous-groupes de 32 avec opérations arithmétiques et permutation, et des tampons adaptés au modèle. Testé sur RTX 2080 SUPER. Pour CUDA, utilise un SDK avec prise en charge de CUDA Graphs.
+- Pour le graphe, `--gpu-mib 2560` limite les poids après préparation. Il faut aussi de la place pour les activations, les états récurrents, les tampons du pilote et le cache KV. `--ctx-size 1024` réduit ce dernier. Le moteur limite chaque grand tampon à moins de 4 Gio.
+
+Sur le chemin GGUF à projections séparées, `--gpu-mib 2560` fixe le seuil de position dans les fichiers en dessous duquel les matrices denses admissibles restent en VRAM. Les autres poids transitent par tranches. Ce seuil exclut les tampons, le contexte du pilote et les allocations temporaires. Réduis-le si la mémoire vidéo est limitée. Les experts GGUF sont lus à la demande.
 
 `--stats` mesure le temps du prompt jusqu’au premier token puis le débit des tokens suivants. Le démarrage et le chargement initial sont exclus, les transferts déclenchés au premier passage sont inclus. La [comparaison avec Colibri C](BENCHMARKS.md) donne aussi la durée du processus entier.
 
@@ -114,6 +122,8 @@ make -C gpu
 GPU_SMOKE_LARGE=1 tools/gpu-smoke.sh
 python3 tools/gguf_parity.py ./colibri-blood --devices cpu cuda vulkan
 python3 tools/server_smoke.py ./colibri-blood /chemin/modele.gguf
+python3 tools/graph_smoke.py ./colibri-blood "$Q3" qwen3-0.6b-q4_k_m
+python3 tools/graph_smoke.py ./colibri-blood "$Q35" qwen3.5-0.8b-q4_k_m
 ```
 
 Le test GGUF utilise NumPy. Le test GPU vérifie aussi la réutilisation des emplacements et une projection dont les poids dépassent 128 Mio. Les tests GPU nécessitent les pilotes, bibliothèques et outils correspondants.

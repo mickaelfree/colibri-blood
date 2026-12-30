@@ -72,3 +72,10 @@ test "the only markup comes from paired bold delimiters" {
     assert emphasis("Paris **est") == "Paris **est"
     assert emphasis("un **mot** et **deux**") == "un <b>mot</b> et <b>deux</b>"
 }
+
+test "empty Qwen preamble stays out of the reply and clipboard" {
+    assert visible_reply("<think>\n\n</think>\n\nBonjour\n", true) == "Bonjour"
+    assert visible_reply("<think></think>\n", true) == ""
+    assert visible_reply("<think>abc</think>\nx", true) == "<think>abc</think>\nx"
+    assert visible_reply("exemple <think></think>", false) == "exemple <think></think>"
+}

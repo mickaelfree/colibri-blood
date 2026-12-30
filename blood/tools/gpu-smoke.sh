@@ -11,7 +11,7 @@ trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$tmp/project/gpu"
 cp package.blood package.lock gpu.blood math.blood model.blood gguf_quant.blood "$tmp/project/"
-cp gpu/loader.c gpu/api.h "$tmp/project/gpu/"
+cp gpu/loader.c gpu/api.h gpu/graph.h "$tmp/project/gpu/"
 cp tools/gpu-smoke.blood.in "$tmp/project/main.blood"
 for backend do
     case "$backend" in

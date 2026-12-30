@@ -1,4 +1,5 @@
 #include "api.h"
+#include "graph.h"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
@@ -89,7 +90,7 @@ __global__ static void packed(const uint8_t *__restrict__ w, const float *__rest
 #define CUDA(call) do { cudaError_t code = (call); if (code != cudaSuccess) \
     GPU_ERROR("CUDA %s: %s", #call, cudaGetErrorString(code)); } while (0)
 
-struct context { float *scratch; size_t capacity; };
+struct context { struct cuda_graph *graph; float *scratch; size_t capacity; };
 
 static int create(void **state, char *error) {
     CUDA(cudaSetDevice(0));
@@ -152,3 +153,5 @@ extern "C" const gpu_api *colibri_gpu_v2(void) {
     static const gpu_api api = { create, destroy, upload, release, run };
     return &api;
 }
+
+#include "cuda_graph.inc"

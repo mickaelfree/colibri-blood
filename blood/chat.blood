@@ -23,6 +23,11 @@ priv fn instruct(t: Tokenizer, c: Config, text: str, first: bool) -> Vec<u64> fa
     if text.trim().is_empty() { fail Problem { message: "empty question" } }
     let prefix = if first { "|||IP_ADDRESS|||" } else { "\n" }
     let sep = if first { "" } else { "\n" }
+    if t.gg is .Some(spec) {
+        if spec.zephyr {
+            return with_bos(c, encode(t, "${sep}<|user|>\n$text</s>\n<|assistant|>\n")?, first)
+        }
+    }
     let formatted = match c.arch {
         "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => "${sep}<|im_start|>user\n$text<|im_end|>\n<|im_start|>assistant\n",
         "gemma3" => "${sep}<start_of_turn>user\n$text<end_of_turn>\n<start_of_turn>model\n",
@@ -50,6 +55,7 @@ priv fn respond(mut m: Model, files: [std.ReadMap], t: Tokenizer, ids: Vec<u64>,
     let start = std.sys.Clock.now()
     let next = prefill(mut m, files, ids)?
     let first = std.sys.Clock.now()
+    let lookup = new_lookup(m.batch, ids)
     let finished = first
     let steps: u64 = 0
     while steps < settings.tokens && !stop(t, m.config, next) {
@@ -66,8 +72,10 @@ priv fn respond(mut m: Model, files: [std.ReadMap], t: Tokenizer, ids: Vec<u64>,
         } else { std.sys.Stdio.write_out(piece)? }
         steps += 1
         finished = std.sys.Clock.now()
-        if steps < settings.tokens || remember {
-            next = forward(mut m, files, next, steps < settings.tokens)?
+        if steps < settings.tokens {
+            next = advance(mut m, files, mut lookup, next, settings.tokens-steps)?
+        } else if remember {
+            let _ = forward(mut m, files, next, false)?
         }
     }
     if remember && m.position < m.config.limit {
