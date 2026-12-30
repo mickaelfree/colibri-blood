@@ -1,0 +1,88 @@
+#version 450
+// A workgroup owns a row. Packed bytes and FP16 scales are extracted from
+// 32-bit words, so this shader needs no 8/16-bit storage extensions.
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0, std430) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1, std430) buffer Scratch { float v[]; };
+layout(push_constant) uniform Operation {
+    uint cols, rows, inner, mode;
+} op;
+shared vec2 partial[64];
+
+uint byteAt(uint at) { return bitfieldExtract(w[at / 4], int(at % 4) * 8, 8); }
+float signedAt(uint at) { return float(bitfieldExtract(int(w[at / 4]), int(at % 4) * 8, 8)); }
+float scaleAt(uint i) {
+    uint base = (3 * op.inner * op.cols + 3) / 4;
+    return uintBitsToFloat(w[base + i]);
+}
+
+// GGUF K-blocks contain eight groups of 32 values. Pair lanes in two
+// batches of 32, each handling four groups per block.
+float packedDot(uint row, uint lane) {
+    uint bytes = op.mode == 12 ? 144 : op.mode == 13 ? 176 : 210;
+    uint start = row * (op.cols / 256) * bytes;
+    float sum = 0.0;
+    for (uint col = 0; col < op.cols; col += 256, start += bytes) {
+        vec2 scales = unpackHalf2x16(w[(start + (op.mode == 14 ? 208 : 0)) / 4]);
+        for (uint i = lane; i < 256; i += 64) {
+            uint g = i / 32, j = i % 32;
+            float value;
+            if (op.mode == 14) {
+                uint lo = byteAt(start + g / 4 * 64 + g % 2 * 32 + j);
+                uint hi = byteAt(start + 128 + g / 4 * 32 + j);
+                lo = (lo >> (g / 2 % 2 * 4)) & 15;
+                hi = (hi >> (g % 4 * 2)) & 3;
+                float scale = scales[start / 2 % 2] * signedAt(start + 192 + i / 16);
+                value = scale * float(int(lo | (hi << 4)) - 32);
+            } else {
+                uint a = byteAt(start + 4 + g % 4);
+                uint b = byteAt(start + 8 + g % 4);
+                uint c = byteAt(start + 12 + g % 4);
+                uint scale = g < 4 ? a & 63 : (c & 15) | ((a >> 6) << 4);
+                uint bias = g < 4 ? b & 63 : (c >> 4) | ((b >> 6) << 4);
+                uint q = (byteAt(start + bytes - 128 + g / 2 * 32 + j) >> (g % 2 * 4)) & 15;
+                if (op.mode == 13) q |= ((byteAt(start + 16 + j) >> g) & 1) << 4;
+                value = scales.x * float(scale) * float(q) - scales.y * float(bias);
+            }
+            sum = fma(value, v[col + i], sum);
+        }
+    }
+    return sum;
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x + gl_WorkGroupID.y * gl_NumWorkGroups.x;
+    uint lane = gl_LocalInvocationID.x;
+    if (row >= (op.mode == 1 ? op.inner : op.rows)) return;
+    uint stride = op.cols * op.inner;
+    uint hidden = op.cols + op.rows;
+    vec2 acc = vec2(0);
+    if (op.mode == 0) {
+        for (uint i = lane; i < op.cols; i += 64)
+            acc.x = fma(uintBitsToFloat(w[row * op.cols + i]), v[i], acc.x);
+    } else if (op.mode == 1) {
+        for (uint i = lane; i < op.cols; i += 64) {
+            uint at = row * op.cols + i;
+            acc = fma(vec2(signedAt(at), signedAt(stride + at)), vec2(v[i]), acc);
+        }
+    } else if (op.mode == 2) {
+        for (uint i = lane; i < op.inner; i += 64)
+            acc.x = fma(signedAt(2 * stride + row * op.inner + i), v[hidden + i], acc.x);
+    } else {
+        acc.x = packedDot(row, lane);
+    }
+    partial[lane] = acc;
+    for (uint width = 32; width != 0; width /= 2) {
+        barrier();
+        if (lane < width) partial[lane] += partial[lane + width];
+    }
+    if (lane != 0) return;
+    if (op.mode == 1) {
+        float gate = partial[0].x * scaleAt(row);
+        float up = partial[0].y * scaleAt(op.inner + row);
+        v[hidden + row] = gate / (1.0 + exp(-gate)) * up;
+    } else {
+        float scale = op.mode == 2 ? scaleAt(2 * op.inner + row) : 1.0;
+        v[op.cols + row] = partial[0].x * scale;
+    }
+}

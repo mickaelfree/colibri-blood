@@ -1,0 +1,85 @@
+namespace colibri
+
+// A device belongs to one model. Dense keys identify immutable matrices.
+// Expert keys identify Blood's LRU slots, and id changes on replacement.
+// All buffers are borrowed for a single call, never retained by the driver.
+extern service Gpu {
+    fn open(kind: u32, mut error: [u8]) -> u64 = "colibri_gpu_open"
+    fn close(device: u64) = "colibri_gpu_close"
+    fn dense(device: u64, key: u64, w: [f32], x: [f32], mut y: [f32], mut error: [u8]) -> i32 = "colibri_gpu_dense"
+    fn packed(device: u64, key: u64, dtype: u64, raw: [u8], x: [f32], mut y: [f32],
+        mut error: [u8]) -> i32 = "colibri_gpu_packed"
+    fn expert(device: u64, key: u64, id: u64, w: [u8], scales: [f32], x: [f32], inner: u64,
+        mut y: [f32], mut error: [u8]) -> i32 = "colibri_gpu_expert"
+}
+
+priv fn gpu_error(error: [u8]) -> Problem {
+    let n = std.bytes.find_byte(error, 0, error.len(), 0)
+    Problem { message: std.text.from_utf8_lossy(error[..n]) }
+}
+
+priv fn gpu_open(backend: str) -> u64 needs { Gpu } fails { Problem } {
+    let kind: u32 = match backend {
+        "cpu" => return 0,
+        "cuda" => 1,
+        "vulkan" => 2,
+        _ => fail Problem { message: "unknown backend $backend (expected cpu, cuda or vulkan)" }
+    }
+    let error = std.bytes.Bytes.zeroed(256)
+    let device = Gpu.open(kind, mut error)
+    if device == 0 { fail gpu_error(error) }
+    device
+}
+
+priv fn gpu_close(device: u64) needs { Gpu } {
+    if device != 0 { Gpu.close(device) }
+}
+
+priv fn gpu_matvec(device: u64, key: u64, w: [f32], x: [f32]) -> Vec<f32>
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    if x.is_empty() || w.is_empty() || w.len() % x.len() != 0 {
+        fail Problem { message: "invalid projection dimensions" }
+    }
+    if device == 0 { return matvec(w, x) }
+    let y = Vec.filled<f32>(w.len() / x.len(), 0.0)
+    let error = std.bytes.Bytes.zeroed(256)
+    if Gpu.dense(device, key, w, x, mut y, mut error) != 0 { fail gpu_error(error) }
+    move y
+}
+
+// The GPU fuses gate, SiLU and up, then applies down. Blood retains top-k
+// routing, probabilities and accumulation in the original selection order.
+priv fn gpu_expert(device: u64, key: u64, id: u64, data: [u8], scales: [f32], x: [f32],
+    inner: u64) -> Vec<f32> needs { Gpu } fails { Problem } {
+    if device == 0 || x.is_empty() || x.len() > 65536 || inner == 0 || inner > 131072 ||
+       3 * inner * x.len() > 4294967295 || data.len() != 3 * inner * x.len() || scales.len() != 2 * inner + x.len() {
+        fail Problem { message: "invalid GPU expert or dimensions" }
+    }
+    let y = Vec.filled<f32>(x.len(), 0.0)
+    let error = std.bytes.Bytes.zeroed(256)
+    if Gpu.expert(device, key, id, data, scales, x, inner, mut y, mut error) != 0 {
+        fail gpu_error(error)
+    }
+    move y
+}
+
+// GGUF K-quants stay compressed on the device. Read one 256-element block
+// at a time in the kernel, with no full-size F32 matrix on the host.
+priv fn gpu_packed(device: u64, key: u64, dtype: u64, raw: [u8], x: [f32], rows: u64)
+    -> Vec<f32> needs { Gpu } fails { Problem } {
+    let bytes: u64 = match dtype {
+        12 => 144,
+        13 => 176,
+        14 => 210,
+        _ => fail Problem { message: "unsupported packed GPU type $dtype" }
+    }
+    if device == 0 || x.is_empty() || x.len() % 256 != 0 || rows == 0 ||
+       raw.len() % bytes != 0 || raw.len() / bytes % rows != 0 ||
+       raw.len() / bytes / rows != x.len() / 256 {
+        fail Problem { message: "invalid packed GPU matrix dimensions" }
+    }
+    let y = Vec.filled<f32>(rows, 0.0)
+    let error = std.bytes.Bytes.zeroed(256)
+    if Gpu.packed(device, key, dtype, raw, x, mut y, mut error) != 0 { fail gpu_error(error) }
+    move y
+}

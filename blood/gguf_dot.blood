@@ -1,0 +1,73 @@
+namespace colibri
+
+// Compute the same f32 products in the same lane order as dot(gg_decode(...))
+// while decoding each row directly from the packed GGML blocks.
+@inline(always)
+priv fn gg_fold16(codes: simd<u8, 16>, scale: f32, bias: f32,
+    x: [f32], at: u64, acc: simd<f32, 8>) -> simd<f32, 8> {
+    let q = std.simd.i16x16.widen_u8(codes).to_array()
+    let lo = std.simd.i16x8.from_array([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+    let hi = std.simd.i16x8.from_array([q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]])
+    let d = std.simd.f32x8.splat(scale)
+    let m = std.simd.f32x8.splat(bias)
+    let a = std.simd.i32x8.widen_i16(lo).to_f32() * d - m
+    let b = std.simd.i32x8.widen_i16(hi).to_f32() * d - m
+    let next = a.fma(std.simd.f32x8.load_slice(x, at), acc)
+    b.fma(std.simd.f32x8.load_slice(x, at + 8), next)
+}
+
+priv fn gg_dot45(raw: [u8], five: bool, x: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    let size: u64 = if five { 176 } else { 144 }
+    for i in 0..(x.len() / 256) {
+        let start = i * size
+        let d = gg_half(raw, start)
+        let minimum = gg_half(raw, start + 2)
+        for group in 0..8 {
+            let col = start + group % 4
+            let a = raw[4 + col]
+            let b = raw[8 + col]
+            let c = raw[12 + col]
+            let scale = d * (if group < 4 { a & 63 } else { (c & 15) | ((a >> 6) << 4) }).to_f32()
+            let bias = minimum * (if group < 4 { b & 63 } else { (c >> 4) | ((b >> 6) << 4) }).to_f32()
+            let shift = std.simd.u8x16.splat((group % 2 * 4).to_u8())
+            let pos = start + size - 128 + group / 2 * 32
+            for half in 0..2 {
+                let qs = std.simd.u8x16.load(raw, pos + half * 16)
+                let q = (qs >> shift) & std.simd.u8x16.splat(15)
+                if five {
+                    let high = std.simd.u8x16.load(raw, start + 16 + half * 16)
+                    let bit = (high >> std.simd.u8x16.splat(group.to_u8())) & std.simd.u8x16.splat(1)
+                    q = q | (bit << std.simd.u8x16.splat(4))
+                }
+                acc = gg_fold16(q, scale, bias, x, i * 256 + group * 32 + half * 16, acc)
+            }
+        }
+    }
+    acc.reduce_add()
+}
+
+priv fn gg_dot6(raw: [u8], x: [f32]) -> f32 {
+    let acc = std.simd.f32x8.splat(0.0)
+    for i in 0..(x.len() / 256) {
+        let start = i * 210
+        let d = gg_half(raw, start + 208)
+        for group in 0..16 {
+            let scale = d * gg_signed(raw[start + 192 + group])
+            let lo_at = start + group / 8 * 64 + group % 4 * 16
+            let hi_at = start + 128 + group / 8 * 32 + group % 2 * 16
+            let lo_shift = std.simd.u8x16.splat((group / 4 % 2 * 4).to_u8())
+            let hi_shift = std.simd.u8x16.splat((group / 2 % 4 * 2).to_u8())
+            let lo = (std.simd.u8x16.load(raw, lo_at) >> lo_shift) & std.simd.u8x16.splat(15)
+            let hi = (std.simd.u8x16.load(raw, hi_at) >> hi_shift) & std.simd.u8x16.splat(3)
+            let q = lo | (hi << std.simd.u8x16.splat(4))
+            acc = gg_fold16(q, scale, scale * 32.0, x, i * 256 + group * 16, acc)
+        }
+    }
+    acc.reduce_add()
+}
+
+// Called after the projection has checked row size and block alignment.
+priv fn gg_dot(raw: [u8], dtype: u64, x: [f32]) -> f32 {
+    if dtype == 14 { gg_dot6(raw, x) } else { gg_dot45(raw, dtype == 13, x) }
+}

@@ -17,10 +17,17 @@ priv fn dot(w: [f32], at: u64, x: [f32]) -> f32 {
     sum
 }
 
-priv fn matvec(w: [f32], x: [f32]) -> Vec<f32> {
+priv fn matvec(w: [f32], x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
     let n = w.len() / x.len()
-    let y = Vec.with_capacity<f32>(n)
-    for r in 0..n { y.push(dot(w, r * x.len(), x)) }
+    let y = Vec.filled<f32>(n, 0.0)
+    if w.len() <= 262144 {
+        for r in 0..n { y[r] = dot(w, r * x.len(), x) }
+        return move y
+    }
+    let chunk = std.num.max(64, (n + 7) / 8)
+    std.tasks.par_for_chunks_mut(mut y, chunk) { part, mut dest =>
+        for j in 0..dest.len() { dest[j] = dot(w, (part * chunk + j) * x.len(), x) }
+    }
     move y
 }
 

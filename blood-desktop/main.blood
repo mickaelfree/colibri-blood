@@ -1,0 +1,282 @@
+namespace desktop
+
+priv fn status(w: Widgets, text: str) needs { Gtk } {
+    write(w.footer, text)
+    tooltip(w.footer, text)
+}
+
+priv fn readiness(w: Widgets, s: Session) needs { Gtk } {
+    if s.model.is_empty() {
+        write(w.model, "Aucun modèle choisi")
+        status(w, "Choisissez un fichier GGUF ou un dossier Colibri pour commencer.")
+        Gtk.enable(w.send, 0)
+    } else {
+        write(w.model, std.path.file_name(s.model) ?? s.model.clone())
+        tooltip(w.model, s.model)
+        status(w, "Chargement au premier envoi   ·   Entrée pour envoyer")
+        Gtk.enable(w.send, 1)
+    }
+}
+
+priv fn browse(w: Widgets, mut s: Session, index: u64) needs { Gtk } {
+    if s.shown > 0 { Gtk.uncss(s.pages[s.shown - 1].tab, c"selected") }
+    s.shown = index
+    if index == 0 { Gtk.page(w.content, w.hero) }
+    else {
+        let page = s.pages[index - 1]
+        Gtk.page(w.content, page.scroll)
+        Gtk.css(page.tab, c"selected")
+    }
+    let live = index == s.active
+    if !live { Gtk.show(w.resume, 1) }
+    Gtk.show(w.composer, if live { 1 } else { 0 })
+    Gtk.show(w.resume, if live { 0 } else { 1 })
+    if !live { status(w, "Archive en lecture seule   ·   Effacée à la fermeture") }
+    else {
+        if index == 0 { readiness(w, s) }
+        else if s.disconnected { status(w, "Le prochain envoi ouvrira une nouvelle discussion.") }
+        else { status(w, "Contexte conservé   ·   Entrée pour envoyer") }
+        let _ = Gtk.focus(w.input)
+    }
+}
+
+priv fn reset(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>)
+    needs { Gtk, std.sys.Process } {
+    close_child(child.take())
+    s.active = 0
+    browse(w, mut s, 0)
+}
+
+priv fn set_busy(w: Widgets, mut s: Session, busy: bool) needs { Gtk } {
+    let idle: i32 = if busy { 0 } else { 1 }
+    Gtk.show(w.stop, 1 - idle)
+    Gtk.show(w.send, idle)
+    for widget in [w.file, w.folder, w.history, w.fresh, w.backend, w.tokens] {
+        Gtk.enable(widget, idle)
+    }
+    if busy { s.timer = Gtk.timeout(45, Gtk.wake().raw(), w.window) }
+    else {
+        let _ = Gtk.remove_timer(s.timer)
+        s.timer = 0
+        let _ = Gtk.focus(w.input)
+        Gtk.caret(w.input, -1)
+    }
+}
+
+priv fn finish(w: Widgets, mut s: Session, summary: str, note: str, error: bool) needs { Gtk } {
+    Gtk.animate(s.reply.spinner, 0)
+    Gtk.show(s.reply.spinner, 0)
+    if error && Gtk.text(w.input).len() == 0 {
+        provide { std.mem.Arena } { Gtk.edit(w.input, ctext(s.pending.trim())) }
+    }
+    s.pending = ""
+    let text = visible_reply(s.output, true)
+    if !text.trim().is_empty() {
+        show_answer(s.reply.answer, text)
+        Gtk.show(s.reply.copy, 1)
+    } else {
+        write(s.reply.answer, if error { "Aucune réponse" } else { "Réponse vide" })
+    }
+    if error { Gtk.css(s.reply.stats, c"error") }
+    write(s.reply.stats, summary)
+    set_busy(w, mut s, false)
+    status(w, note)
+}
+
+priv fn failure(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>, problem: str)
+    needs { Gtk, std.sys.Process } {
+    close_child(child.take())
+    s.disconnected = true
+    finish(w, mut s, problem, "Le prochain envoi ouvrira une nouvelle discussion.", true)
+}
+
+priv fn send(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>)
+    needs { Gtk, std.sys.Process, std.sys.Clock } {
+    if s.timer != 0 || s.active != s.shown { return }
+    let question = clean_prompt(Gtk.text(w.input).to_str() ?? "")
+    if question.is_empty() { return }
+    if question == "/reset" {
+        Gtk.edit(w.input, c"")
+        reset(w, mut s, mut child)
+        return
+    }
+    if question == "/quit" { Gtk.show(w.window, 0); return }
+    if s.model.is_empty() { readiness(w, s); return }
+    if question.len() > 131072 {
+        status(w, "Message trop long. Limite de 131 072 octets par envoi.")
+        return
+    }
+    let engine = match Gtk.selected(w.backend) { 1 => "cuda", 2 => "vulkan", _ => "cpu" }
+    let tokens = Gtk.get_spin(w.tokens)
+    if child.is_none() || engine != s.engine || tokens != s.tokens {
+        reset(w, mut s, mut child)
+        s.engine = engine.clone()
+        s.tokens = tokens
+        let name = std.path.file_name(s.model) ?? s.model.clone()
+        s.pages.push(new_page(w, question, name, engine, tokens))
+        s.active = s.pages.len()
+        s.shown = s.active
+    }
+    s.first = child.is_none()
+    s.disconnected = false
+    s.sent = 0
+    s.pending = "$question\n"
+    s.started = std.sys.Clock.now()
+    s.output.clear()
+    s.errors.clear()
+    s.report = ""
+    s.reply = turn(w.window, s.pages[s.active - 1], question)
+    Gtk.edit(w.input, c"")
+    set_busy(w, mut s, true)
+    status(w, "Génération en cours   ·   Échap pour arrêter")
+    connect_worker(s, mut child) catch {
+        std.sys.IoError { path, kind } => {
+            failure(w, mut s, mut child, "Impossible de lancer le moteur. $path — ${kind.message()}")
+        }
+    }
+}
+
+priv fn poll(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>)
+    needs { Gtk, std.sys.Process, std.sys.Clock } {
+    let previous = s.output.len()
+    let ended = receive(mut child, mut s) catch {
+        std.sys.IoError { kind, .. } => {
+            failure(w, mut s, mut child, "Communication interrompue. ${kind.message()}")
+            return
+        }
+    }
+    let adj = s.pages[s.active - 1].adj
+    let at_bottom = Gtk.upper(adj) - Gtk.page_size(adj) - Gtk.value(adj) < 60.0
+    Gtk.set(adj, c"follow", if at_bottom || previous == 0 { 1 } else { 0 })
+    let last = marker(s.errors)
+    if last.starts_with("Generated ") {
+        tooltip(s.reply.stats, last)
+        finish(w, mut s, performance(last), "Contexte conservé   ·   Entrée pour envoyer", false)
+    } else if last.starts_with("Context full") {
+        finish(w, mut s, "Contexte plein. Raccourcissez la question ou ouvrez une nouvelle discussion.",
+            "Réduisez aussi la limite de tokens si nécessaire.", true)
+    } else if ended {
+        let info = std.text.from_utf8_lossy(s.errors).trim()
+        let msg = if info.is_empty() { "Le moteur s’est arrêté avant la fin de la réponse." }
+            else { "Vérifiez le modèle et les réglages.\n$info" }
+        failure(w, mut s, mut child, msg)
+    } else {
+        if previous != s.output.len() { show_answer(s.reply.answer, visible_reply(s.output, false)) }
+        let seconds = (std.sys.Clock.now() - s.started) / 1000000000
+        let phase = if !s.output.is_empty() { "Génération" }
+            else if s.first { "Chargement du modèle et lecture du message" } else { "Lecture du message" }
+        let progress = "$phase…   $seconds s"
+        if progress != s.report {
+            write(s.reply.stats, progress)
+            s.report = move progress
+        }
+    }
+}
+
+priv fn choose(w: Widgets, mut s: Session, folder: bool) needs { Gtk } {
+    let title = if folder { c"Choisir le dossier du modèle Colibri" } else { c"Choisir un fichier GGUF" }
+    let d = Gtk.chooser(title, w.window, if folder { 2 } else { 0 }, c"Ouvrir", c"Annuler")
+    if !folder {
+        let f = Gtk.filter()
+        Gtk.filter_name(f, c"Modèle GGUF")
+        Gtk.pattern(f, c"*.[gG][gG][uU][fF]")
+        Gtk.attach_filter(d, f)
+    }
+    s.dialog = d
+    Gtk.modal(d, 1)
+    let _ = Gtk.connect(d, c"response", Gtk.dialog().raw(), w.window, 0, 0)
+    Gtk.open(d)
+}
+
+priv fn accept(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>)
+    needs { Gtk, std.sys.Process } {
+    let d = s.dialog
+    s.dialog = 0
+    defer Gtk.unref(d)
+    if Gtk.get(d, c"accept") == 0 { return }
+    let file = Gtk.chosen(d)
+    if file != 0 {
+        defer Gtk.unref(file)
+        if Gtk.path(file) is .Some(path) {
+            defer Gtk.free(path.as_ptr())
+            let name = path.to_str() ?? ""
+            if !name.is_empty() {
+                if name != s.model {
+                    s.model = move name
+                    reset(w, mut s, mut child)
+                }
+                return
+            }
+        }
+    }
+    status(w, "Sélectionnez un chemin local valide en UTF-8.")
+}
+
+priv fn handle(w: Widgets, mut s: Session, mut child: Option<std.sys.IoChild>, target: u64)
+    needs { Gtk, std.sys.Process, std.sys.Clock } {
+    if target == w.stop && s.timer != 0 {
+        failure(w, mut s, mut child, "Génération arrêtée.")
+    } else if target == w.input || target == w.send {
+        send(w, mut s, mut child)
+    } else if target == w.fresh {
+        Gtk.edit(w.input, c"")
+        reset(w, mut s, mut child)
+    } else if target == w.resume { browse(w, mut s, s.active) }
+    else if target == w.file || target == w.folder { choose(w, mut s, target == w.folder) }
+    else if target == s.dialog { accept(w, mut s, mut child) }
+    else if target == w.explain || target == w.write || target == w.ideas {
+        let example = if target == w.explain { c"Explique-moi simplement " }
+            else if target == w.write { c"Rédige un court message pour " }
+            else { c"Propose trois idées originales pour " }
+        Gtk.edit(w.input, example)
+        let _ = Gtk.focus(w.input)
+        Gtk.caret(w.input, -1)
+    } else if Gtk.get(target, c"copy") != 0 {
+        Gtk.copy(Gtk.clipboard(Gtk.display()), Gtk.read(Gtk.get(target, c"copy")))
+        status(w, "Réponse copiée")
+    } else {
+        for i in 0..s.pages.len() {
+            if s.pages[i].tab == target {
+                browse(w, mut s, i + 1)
+                return
+            }
+        }
+    }
+}
+
+priv fn run(args: Vec<str>) -> u8 needs { Gtk, std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    Gtk.set_program(c"colibri-blood")
+    Gtk.set_name(c"Colibri Blood")
+    if Gtk.init() == 0 {
+        std.sys.Stdio.eprintln("Colibri nécessite un affichage Wayland ou X11.")
+        return 2
+    }
+    let win = Gtk.window()
+    let w = build(win, args.get(2) ?? "cpu")
+    let s = Session {
+        program: args.get(1) ?? "./colibri-blood-linux-x86_64", model: args.get(0) ?? "",
+        output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new()
+    }
+    let child: Option<std.sys.IoChild> = .None
+    readiness(w, s)
+    Gtk.present(win)
+    let _ = Gtk.focus(w.input)
+    while Gtk.visible(win) != 0 {
+        let _ = Gtk.tick(0, 1)
+        let action = Gtk.get(win, c"pending")
+        if action != 0 {
+            Gtk.set(win, c"pending", 0)
+            handle(w, mut s, mut child, action)
+        }
+        if s.timer != 0 { poll(w, mut s, mut child) }
+    }
+    if s.timer != 0 { let _ = Gtk.remove_timer(s.timer) }
+    if s.dialog != 0 { Gtk.unref(s.dialog) }
+    close_child(move child)
+    Gtk.destroy(win)
+    0
+}
+
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Env } {
+    provide { Gtk } { run(std.os.args()) }
+}

@@ -1,0 +1,235 @@
+namespace desktop
+
+// Linux x86-64 ABI. Opaque GTK object addresses are borrowed u64s. Containers
+// sink each child's floating reference, so removing its parent releases it.
+extern service Gtk {
+    fn init() -> i32 = "gtk_init_check"
+    fn set_name(name: std.ffi.CStr) = "g_set_application_name"
+    fn set_program(name: std.ffi.CStr) = "g_set_prgname"
+    fn spinner() -> u64 = "gtk_spinner_new"
+    fn animate(spinner: u64, yes: i32) = "gtk_spinner_set_spinning"
+    fn keys() -> u64 = "gtk_event_controller_key_new"
+    fn listen(widget: u64, controller: u64) = "gtk_widget_add_controller"
+    fn phase(controller: u64, phase: i32) = "gtk_event_controller_set_propagation_phase"
+    @c_symbol("cb_key") fn key() -> std.ffi.CFn<fn(u64,u32,u32,u32,u64) -> i32>
+    fn window() -> u64 = "gtk_window_new"
+    fn title(w: u64, text: std.ffi.CStr) = "gtk_window_set_title"
+    fn size(w: u64, x: i32, y: i32) = "gtk_window_set_default_size"
+    fn hide_on_close(w: u64, yes: i32) = "gtk_window_set_hide_on_close"
+    fn present(win: u64) = "gtk_window_present"
+    fn destroy(win: u64) = "gtk_window_destroy"
+    fn header() -> u64 = "gtk_header_bar_new"
+    fn titlebar(w: u64, bar: u64) = "gtk_window_set_titlebar"
+    fn header_start(bar: u64, w: u64) = "gtk_header_bar_pack_start"
+    fn header_end(bar: u64, w: u64) = "gtk_header_bar_pack_end"
+    fn header_center(bar: u64, w: u64) = "gtk_header_bar_set_title_widget"
+    fn child(w: u64, child: u64) = "gtk_window_set_child"
+    fn tick(ctx: u64, block: i32) -> i32 = "g_main_context_iteration"
+    fn get(w: u64, key: std.ffi.CStr) -> u64 = "g_object_get_data"
+    fn set(w: u64, key: std.ffi.CStr, value: u64) = "g_object_set_data"
+    fn unref(handle: u64) = "g_object_unref"
+    fn free(addr: u64) = "g_free"
+    fn bytes(data: [u8]) -> u64 = "g_bytes_new"
+    fn free_bytes(data: u64) = "g_bytes_unref"
+    fn texture(width: i32, height: i32, format: i32, bytes: u64, stride: u64) -> u64 = "gdk_memory_texture_new"
+    fn picture(texture: u64) -> u64 = "gtk_image_new_from_paintable"
+    fn icon(name: std.ffi.CStr) -> u64 = "gtk_image_new_from_icon_name"
+    fn icon_size(image: u64, pixels: i32) = "gtk_image_set_pixel_size"
+    fn display() -> u64 = "gdk_display_get_default"
+    fn clipboard(d: u64) -> u64 = "gdk_display_get_clipboard"
+    fn copy(clipboard: u64, text: std.ffi.CStr) = "gdk_clipboard_set_text"
+    fn provider() -> u64 = "gtk_css_provider_new"
+    fn load_css(provider: u64, data: [u8]) = "gtk_css_provider_load_from_data"
+    fn theme(display: u64, provider: u64, priority: u32) = "gtk_style_context_add_provider_for_display"
+    fn css(w: u64, name: std.ffi.CStr) = "gtk_widget_add_css_class"
+    fn uncss(w: u64, name: std.ffi.CStr) = "gtk_widget_remove_css_class"
+    fn tip(w: u64, text: std.ffi.CStr) = "gtk_widget_set_tooltip_text"
+    fn h(w: u64, align: i32) = "gtk_widget_set_halign"
+    fn v(w: u64, align: i32) = "gtk_widget_set_valign"
+    fn grow_x(w: u64, yes: i32) = "gtk_widget_set_hexpand"
+    fn grow_y(w: u64, yes: i32) = "gtk_widget_set_vexpand"
+    fn min_size(w: u64, x: i32, y: i32) = "gtk_widget_set_size_request"
+    fn enable(w: u64, yes: i32) = "gtk_widget_set_sensitive"
+    fn show(w: u64, yes: i32) = "gtk_widget_set_visible"
+    fn visible(w: u64) -> i32 = "gtk_widget_get_visible"
+    fn focus(w: u64) -> i32 = "gtk_widget_grab_focus"
+    fn box_new(orientation: i32, gap: i32) -> u64 = "gtk_box_new"
+    fn append(parent: u64, widget: u64) = "gtk_box_append"
+    fn prepend(parent: u64, widget: u64) = "gtk_box_prepend"
+    fn equal(parent: u64, yes: i32) = "gtk_box_set_homogeneous"
+    fn button() -> u64 = "gtk_button_new"
+    fn content(button: u64, widget: u64) = "gtk_button_set_child"
+    fn label(text: std.ffi.CStr) -> u64 = "gtk_label_new"
+    fn write(label: u64, text: std.ffi.CStr) = "gtk_label_set_text"
+    fn rich(label: u64, text: std.ffi.CStr) = "gtk_label_set_markup"
+    fn read(label: u64) -> std.ffi.CStr = "gtk_label_get_text"
+    fn left(label: u64, x: f32) = "gtk_label_set_xalign"
+    fn wrap(label: u64, yes: i32) = "gtk_label_set_wrap"
+    fn wrap_mode(label: u64, mode: i32) = "gtk_label_set_wrap_mode"
+    fn selectable(label: u64, yes: i32) = "gtk_label_set_selectable"
+    fn ellipsis(label: u64, mode: i32) = "gtk_label_set_ellipsize"
+    fn max_chars(label: u64, n: i32) = "gtk_label_set_max_width_chars"
+    fn choice(strings: u64) -> u64 = "gtk_string_list_new"
+    fn add_choice(list: u64, text: std.ffi.CStr) = "gtk_string_list_append"
+    fn dropdown(list: u64, expr: u64) -> u64 = "gtk_drop_down_new"
+    fn select(dropdown: u64, index: u32) = "gtk_drop_down_set_selected"
+    fn selected(dropdown: u64) -> u32 = "gtk_drop_down_get_selected"
+    fn spin(lo: f64, hi: f64, step: f64) -> u64 = "gtk_spin_button_new_with_range"
+    fn set_spin(spin: u64, x: f64) = "gtk_spin_button_set_value"
+    fn get_spin(spin: u64) -> i32 = "gtk_spin_button_get_value_as_int"
+    fn entry() -> u64 = "gtk_entry_new"
+    fn hint(entry: u64, text: std.ffi.CStr) = "gtk_entry_set_placeholder_text"
+    fn text(entry: u64) -> std.ffi.CStr = "gtk_editable_get_text"
+    fn edit(entry: u64, text: std.ffi.CStr) = "gtk_editable_set_text"
+    fn caret(entry: u64, position: i32) = "gtk_editable_set_position"
+    fn scroll() -> u64 = "gtk_scrolled_window_new"
+    fn policy(scroll: u64, horizontal: i32, vertical: i32) = "gtk_scrolled_window_set_policy"
+    fn body(scroll: u64, child: u64) = "gtk_scrolled_window_set_child"
+    fn adjustment(scroll: u64) -> u64 = "gtk_scrolled_window_get_vadjustment"
+    fn upper(adj: u64) -> f64 = "gtk_adjustment_get_upper"
+    fn value(adj: u64) -> f64 = "gtk_adjustment_get_value"
+    fn page_size(adj: u64) -> f64 = "gtk_adjustment_get_page_size"
+    fn jump(adj: u64, target: f64) = "gtk_adjustment_set_value"
+    fn stack() -> u64 = "gtk_stack_new"
+    fn add(stack: u64, widget: u64) -> u64 = "gtk_stack_add_child"
+    fn page(stack: u64, widget: u64) = "gtk_stack_set_visible_child"
+    fn chooser(title: std.ffi.CStr, parent: u64, mode: i32, accept: std.ffi.CStr, cancel: std.ffi.CStr) -> u64 = "gtk_file_chooser_native_new"
+    fn modal(dialog: u64, yes: i32) = "gtk_native_dialog_set_modal"
+    fn open(dialog: u64) = "gtk_native_dialog_show"
+    fn chosen(dialog: u64) -> u64 = "gtk_file_chooser_get_file"
+    fn path(file: u64) -> Option<std.ffi.CStr> = "g_file_get_path"
+    fn filter() -> u64 = "gtk_file_filter_new"
+    fn pattern(filter: u64, glob: std.ffi.CStr) = "gtk_file_filter_add_pattern"
+    fn filter_name(filter: u64, name: std.ffi.CStr) = "gtk_file_filter_set_name"
+    fn attach_filter(dialog: u64, filter: u64) = "gtk_file_chooser_add_filter"
+    fn connect(w: u64, signal: std.ffi.CStr, callback: u64, data: u64, destroy: u64, flags: i32) -> u64 = "g_signal_connect_data"
+    fn timeout(ms: u32, callback: u64, data: u64) -> u32 = "g_timeout_add"
+    fn remove_timer(source: u32) -> i32 = "g_source_remove"
+    @c_symbol("cb_action") fn action() -> std.ffi.CFn<fn(u64,u64)>
+    @c_symbol("cb_dialog") fn dialog() -> std.ffi.CFn<fn(u64,i32,u64)>
+    @c_symbol("cb_wake") fn wake() -> std.ffi.CFn<fn(u64) -> i32>
+    @c_symbol("cb_scroll") fn follow() -> std.ffi.CFn<fn(u64,u64)>
+}
+
+// GTK callbacks only post events to their owning window. Blood owns the session
+// and processes those events outside signal emission on the GTK thread.
+@c_fn("cb_action") pub fn action(widget: u64, window: u64) {
+    provide { Gtk } { Gtk.set(window, c"pending", widget) }
+}
+
+@c_fn("cb_dialog") pub fn responded(dialog: u64, response: i32, window: u64) {
+    provide { Gtk } {
+        if response == -3 { Gtk.set(dialog, c"accept", 1) }
+        Gtk.set(window, c"pending", dialog)
+    }
+}
+
+@c_fn("cb_wake") pub fn wake(_window: u64) -> i32 { 1 }
+
+@c_fn("cb_scroll") pub fn follow(adj: u64, _unused: u64) {
+    provide { Gtk } {
+        if Gtk.get(adj, c"follow") == 1 { Gtk.jump(adj, Gtk.upper(adj)) }
+    }
+}
+
+fn ctext(s: str) -> std.ffi.CStr needs { std.mem.Arena } {
+    std.ffi.CStr.from_str(s) ?? c""
+}
+
+fn write(label: u64, text: str) needs { Gtk } {
+    provide { std.mem.Arena } { Gtk.write(label, ctext(text)) }
+}
+
+fn tooltip(widget: u64, text: str) needs { Gtk } {
+    provide { std.mem.Arena } { Gtk.tip(widget, ctext(text)) }
+}
+
+fn style(widget: u64, css: std.ffi.CStr) -> u64 needs { Gtk } {
+    Gtk.css(widget, css)
+    widget
+}
+
+fn label(text: str, css: std.ffi.CStr) -> u64 needs { Gtk } {
+    provide { std.mem.Arena } {
+        let w = style(Gtk.label(ctext(text)), css)
+        Gtk.left(w, 0.0)
+        w
+    }
+}
+
+fn compact(w: u64, max: i32) needs { Gtk } {
+    Gtk.ellipsis(w, 3)
+    Gtk.max_chars(w, max)
+}
+
+fn paragraph(text: str, css: std.ffi.CStr) -> u64 needs { Gtk } {
+    let w = label(text, css)
+    Gtk.wrap(w, 1)
+    Gtk.wrap_mode(w, 2)
+    Gtk.selectable(w, 1)
+    w
+}
+
+fn scroller(widget: u64) -> u64 needs { Gtk } {
+    let w = Gtk.scroll()
+    Gtk.policy(w, 2, 1)
+    Gtk.body(w, widget)
+    Gtk.grow_y(w, 1)
+    w
+}
+
+fn button(window: u64, content: u64, css: std.ffi.CStr) -> u64 needs { Gtk } {
+    let w = style(Gtk.button(), css)
+    Gtk.content(w, content)
+    let _ = Gtk.connect(w, c"clicked", Gtk.action().raw(), window, 0, 0)
+    w
+}
+
+fn caption(icon: std.ffi.CStr, title: str) -> u64 needs { Gtk } {
+    let row = Gtk.box_new(0, 7)
+    Gtk.h(row, 3)
+    Gtk.append(row, Gtk.icon(icon))
+    Gtk.append(row, label(title, c"caption"))
+    row
+}
+
+@c_fn("cb_key") pub fn key(_controller: u64, symbol: u32, _code: u32, mods: u32, win: u64) -> i32 {
+    provide { Gtk } {
+        let stop = Gtk.get(win, c"stop")
+        if symbol == 0xff1b && Gtk.visible(stop) != 0 {
+            Gtk.set(win, c"pending", stop)
+            return 1
+        }
+        if symbol == 110 && (mods & 4) != 0 && Gtk.visible(stop) == 0 {
+            Gtk.set(win, c"pending", Gtk.get(win, c"fresh"))
+            return 1
+        }
+        0
+    }
+}
+
+// Escape model output before inserting the only supported inline style.
+// An unfinished pair remains visible while tokens are still arriving.
+fn emphasis(text: str) -> str {
+    let chunks = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").split("**")
+    let result = ""
+    for i in 0..chunks.len() {
+        if i % 2 == 1 {
+            if i + 1 == chunks.len() { result.push("**") }
+            else {
+                result.push("<b>")
+                result.push(chunks[i])
+                result.push("</b>")
+                continue
+            }
+        }
+        result.push(chunks[i])
+    }
+    move result
+}
+
+fn show_answer(widget: u64, text: str) needs { Gtk } {
+    if text.contains("**") && !text.contains("`") {
+        provide { std.mem.Arena } { Gtk.rich(widget, ctext(emphasis(text))) }
+    } else { write(widget, text) }
+}

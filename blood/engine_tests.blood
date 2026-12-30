@@ -70,17 +70,19 @@ test "tokenizer merges byte pairs and matches longest additional tokens" {
 test "expert slots retain the most recently used item on eviction" {
     provide { std.sys.MemFs } {
         std.sys.Fs.write("weights", [12, 0, 0, 128, 63])?
+        let maps = map_shards(["weights"])?
+        defer unmap(move maps)
         let data = Tensor { path: "weights", offset: 0, size: 1, dtype: .I8, rows: 1, cols: 0 }
         let scales = Tensor { path: "weights", offset: 1, size: 4, dtype: .F32, rows: 1, cols: 0 }
         let cache = Cache { sources: Vec.filled(3, Source { data: move data, scales: move scales }),
             slots: [], capacity: 2 }
-        assert acquire(mut cache, 0)? == 0
-        assert acquire(mut cache, 1)? == 1
-        assert acquire(mut cache, 0)? == 0
-        assert acquire(mut cache, 2)? == 1
+        assert acquire(mut cache, 0, maps.view_linear())? == 0
+        assert acquire(mut cache, 1, maps.view_linear())? == 1
+        assert acquire(mut cache, 0, maps.view_linear())? == 0
+        assert acquire(mut cache, 2, maps.view_linear())? == 1
         assert cache.slots[0].id == 0 && cache.slots[1].id == 2
         assert cache.hits == 1 && cache.misses == 3
-        assert cache.slots[1].data[0] == 12 && cache.slots[1].scales[0] == 1.0
+        assert mapped(maps.view_linear(), 0, 0, 1)?[0] == 12 && cache.slots[1].scales[0] == 1.0
     }
 }
 

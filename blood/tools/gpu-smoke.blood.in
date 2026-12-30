@@ -1,0 +1,141 @@
+namespace colibri
+
+// Use non-power-of-two shapes to check row tails and dispatch boundaries.
+// The matrix spans two Vulkan uploads and more than 65,535 workgroups.
+priv fn smoke_dense(device: u64) needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let v = Vec.filled<f32>(33, 1.0)
+    let w = Vec.filled<f32>(33 * 65537, 3.0)
+    let dense = gpu_matvec(device, 77, w, v)?
+    for i in 0..dense.len() {
+        if dense[i] != 99.0 { fail Problem { message: "dense row $i" } }
+    }
+    for i in 0..3 {
+        let temp = gpu_matvec(device, 1000000, Vec.filled<f32>(33, i.to_f32()), v)?
+        if temp[0] != 33.0 * i.to_f32() { fail Problem { message: "stale transient dense data" } }
+    }
+}
+
+// The expert reuses the dense key in its own namespace. Exercise replacement
+// with an unaligned scale table and compare to a scalar signed-byte reference.
+priv fn smoke_expert(device: u64) needs { Gpu } fails { Problem } {
+    let x = Vec.filled<f32>(37, 0.125)
+    let inner: u64 = 19
+    let stride = inner * x.len()
+    for id in 0..3 {
+        let data: Vec<u8> = []
+        for i in 0..(3 * stride) { data.push(((i * 73 + id * 31) % 256).to_u8()) }
+        let scales: Vec<f32> = []
+        for i in 0..(2 * inner + x.len()) { scales.push((i % 7 + 1).to_f32() / 256.0) }
+        let hidden: Vec<f32> = []
+        for j in 0..inner {
+            let g: f32 = 0.0
+            let u: f32 = 0.0
+            for i in 0..x.len() {
+                let at = j * x.len() + i
+                g += gg_signed(data[at]) * x[i]
+                u += gg_signed(data[stride + at]) * x[i]
+            }
+            g *= scales[j]
+            u *= scales[inner + j]
+            hidden.push(g / (1.0 + std.f32.exp(-g)) * u)
+        }
+        let actual = gpu_expert(device, 77, id, data, scales, x, inner)?
+        for j in 0..actual.len() {
+            let expected: f32 = 0.0
+            for i in 0..inner { expected += gg_signed(data[2 * stride + j * inner + i]) * hidden[i] }
+            expected *= scales[2 * inner + j]
+            if !actual[j].is_finite() || std.f32.abs(actual[j] - expected) > 0.00001 {
+                fail Problem { message: "expert $id row $j expected $expected got ${actual[j]}" }
+            }
+        }
+    }
+}
+
+priv fn smoke_packed(device: u64, dtype: u64) needs { Gpu } fails { Problem } {
+    let size = gg_bytes(dtype, 256)?
+    let raw: Vec<u8> = []
+    for i in 0..(size * 3) { raw.push(((i * i * 7 + i * 23 + 43) % 256).to_u8()) }
+    // Finite binary scales make all of the basis projections exact.
+    for block in 0..3 {
+        let base = block * size
+        let d = if dtype == 14 { base + 208 } else { base }
+        raw[d] = 0
+        raw[d + 1] = 28
+        if dtype != 14 {
+            raw[base + 2] = 0
+            raw[base + 3] = 32
+        }
+    }
+    let expected = gg_decode(raw, dtype, 768)?
+    for k in 0..256 {
+        let x = Vec.filled<f32>(256, 0.0)
+        x[k] = 1.0
+        let actual = gpu_packed(device, dtype, dtype, raw, x, 3)?
+        for row in 0..3 {
+            let value = expected[row * 256 + k]
+            if actual[row] != value {
+                fail Problem { message: "type $dtype row $row index $k expected $value got ${actual[row]}" }
+            }
+        }
+    }
+    // Keep the shape and transient key fixed while changing all three blocks.
+    let x = Vec.filled<f32>(768, 1.0)
+    for i in 0..3 {
+        let offset: u64 = if dtype == 14 { 209 } else { 1 }
+        for j in 0..3 { raw[j * size + offset] = (28 + 4 * i).to_u8() }
+        let values = gg_decode(raw, dtype, 768)?
+        let actual = gpu_packed(device, 1000000, dtype, raw, x, 1)?
+        if actual[0] != dot(values, 0, x) { fail Problem { message: "stale transient type $dtype" } }
+    }
+}
+
+priv fn smoke_large(device: u64) needs { Gpu } fails { Problem } {
+    let rows: u64 = 65537
+    let cols: u64 = 2560
+    let stride = gg_bytes(14, cols)?
+    let raw = Vec.filled<u8>(rows * stride, 0)
+    let x = Vec.filled<f32>(cols, 0.0)
+    for row in 0..rows {
+        raw[row * stride + 192] = (row % 127 + 1).to_u8()
+        raw[row * stride + 209] = 60
+    }
+    for i in 0..3 {
+        let key: u64 = if i == 0 { 1000000 } else { 88 }
+        x[0] = (i + 1).to_f32()
+        let y = gpu_packed(device, key, 14, raw, x, rows)?
+        for row in 0..rows {
+            let expected = -32.0 * (row % 127 + 1).to_f32() * x[0]
+            if y[row] != expected { fail Problem { message: "Q6_K tile output row $row" } }
+        }
+    }
+}
+
+priv fn smoke(backend: str, large: bool)
+    needs { std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem } {
+    let device = gpu_open(backend)?
+    defer gpu_close(device)
+    smoke_dense(device)?
+    smoke_expert(device)?
+    for dtype in 12..=14 { smoke_packed(device, dtype)? }
+    std.sys.Stdio.eprintln("$backend passed F32, int8 experts, Q4_K, Q5_K, Q6_K and transient replacements")
+    if large {
+        smoke_large(device)?
+        std.sys.Stdio.eprintln("$backend passed the multi-tile Q6_K projection")
+    }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    if args.len() != 2 { return 2 }
+    provide { Gpu, std.tasks.PoolTasks } {
+        try {
+            smoke(args[0], args[1] == "1")?
+            0
+        } catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("GPU smoke test failed: $message")
+                1
+            }
+        }
+    }
+}

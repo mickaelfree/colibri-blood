@@ -1,0 +1,227 @@
+namespace desktop
+
+struct Widgets {
+    window: u64,
+    fresh: u64,
+    history: u64,
+    empty: u64,
+    model: u64,
+    file: u64,
+    folder: u64,
+    backend: u64,
+    tokens: u64,
+    content: u64,
+    hero: u64,
+    explain: u64,
+    write: u64,
+    ideas: u64,
+    composer: u64,
+    input: u64,
+    send: u64,
+    stop: u64,
+    resume: u64,
+    footer: u64
+}
+
+@derive(Copy)
+struct Page {
+    scroll: u64,
+    thread: u64,
+    tab: u64,
+    adj: u64
+}
+
+@derive(Copy)
+struct Reply { answer: u64 = 0, stats: u64 = 0, copy: u64 = 0, spinner: u64 = 0 }
+
+fn center(widget: u64) -> u64 needs { Gtk } {
+    Gtk.h(widget, 3)
+    widget
+}
+
+fn row_setting(parent: u64, title: str, control: u64) needs { Gtk } {
+    let line = Gtk.box_new(0, 10)
+    let name = label(title, c"setting")
+    Gtk.grow_x(name, 1)
+    Gtk.append(line, name)
+    Gtk.append(line, control)
+    Gtk.append(parent, line)
+}
+
+fn header(win: u64) needs { Gtk } {
+    let bar = style(Gtk.header(), c"colibri")
+    Gtk.header_start(bar, bird(3))
+    Gtk.header_start(bar, label("Colibri", c"brand"))
+    let badge = label("BLOOD", c"edition")
+    Gtk.v(badge, 3)
+    Gtk.header_start(bar, badge)
+    Gtk.header_center(bar, label("", c"subtle"))
+    let local = style(caption(c"security-high-symbolic", "Traitement local"), c"local")
+    Gtk.header_end(bar, local)
+    Gtk.titlebar(win, bar)
+}
+
+fn build(win: u64, engine: str) -> Widgets needs { Gtk } {
+    apply_theme()
+    Gtk.css(win, c"colibri")
+    Gtk.title(win, c"Colibri Blood")
+    Gtk.size(win, 1060, 720)
+    Gtk.hide_on_close(win, 1)
+    header(win)
+    let root = Gtk.box_new(0, 0)
+    Gtk.child(win, root)
+
+    let sidebar = style(Gtk.box_new(1, 10), c"panel")
+    Gtk.min_size(sidebar, 267, -1)
+    Gtk.grow_x(sidebar, 0)
+    Gtk.append(root, sidebar)
+    let fresh = button(win, caption(c"list-add-symbolic", "Nouvelle discussion"), c"new")
+    Gtk.tip(fresh, c"Nouvelle discussion (Ctrl + N)")
+    Gtk.append(sidebar, fresh)
+    Gtk.append(sidebar, label("DISCUSSIONS", c"section"))
+    let history = Gtk.box_new(1, 4)
+    let empty = label("Aucune pour le moment", c"subtle")
+    Gtk.append(history, empty)
+    let recent = scroller(history)
+    Gtk.min_size(recent, -1, 52)
+    Gtk.append(sidebar, recent)
+    tooltip(recent, "L’historique est effacé à la fermeture de Colibri.")
+    let options = style(Gtk.box_new(1, 10), c"options")
+    Gtk.append(sidebar, options)
+    Gtk.append(options, label("MODÈLE", c"section"))
+    let model = label("", c"name")
+    compact(model, 23)
+    Gtk.append(options, model)
+    let pick = Gtk.box_new(0, 7)
+    Gtk.equal(pick, 1)
+    let file = button(win, caption(c"document-open-symbolic", "GGUF"), c"open")
+    let folder = button(win, caption(c"folder-symbolic", "Dossier"), c"open")
+    Gtk.tip(file, c"Ouvrir un fichier .gguf")
+    Gtk.tip(folder, c"Ouvrir un dossier de poids Colibri")
+    Gtk.append(pick, file)
+    Gtk.append(pick, folder)
+    Gtk.append(options, pick)
+    Gtk.append(options, label("GÉNÉRATION", c"section"))
+    let list = Gtk.choice(0)
+    Gtk.add_choice(list, c"CPU")
+    Gtk.add_choice(list, c"CUDA")
+    Gtk.add_choice(list, c"Vulkan")
+    let backend = Gtk.dropdown(list, 0)
+    Gtk.select(backend, match engine { "cuda" => 1, "vulkan" => 2, _ => 0 })
+    row_setting(options, "Moteur", backend)
+    let tokens = Gtk.spin(1.0, 8192.0, 1.0)
+    Gtk.set_spin(tokens, 128.0)
+    Gtk.tip(tokens, c"Nombre maximal de tokens par réponse")
+    row_setting(options, "Tokens max.", tokens)
+    let note = label("Un changement de réglage ouvre une nouvelle discussion au prochain envoi.", c"subtle")
+    Gtk.wrap(note, 1)
+    Gtk.max_chars(note, 26)
+    Gtk.append(options, note)
+
+    let main = Gtk.box_new(1, 0)
+    Gtk.grow_x(main, 1)
+    Gtk.append(root, main)
+    let content = Gtk.stack()
+    Gtk.grow_y(content, 1)
+    Gtk.append(main, content)
+    let hero = style(Gtk.box_new(1, 8), c"hero")
+    Gtk.v(hero, 3)
+    let _ = Gtk.add(content, hero)
+    Gtk.append(hero, center(bird(7)))
+    Gtk.append(hero, center(label("Que souhaitez-vous explorer ?", c"headline")))
+    Gtk.append(hero, center(label("Vos messages restent sur cet ordinateur.", c"subtitle")))
+    let suggestions = center(style(Gtk.box_new(0, 9), c"suggestions"))
+    Gtk.append(hero, suggestions)
+    let explain = button(win, caption(c"system-search-symbolic", "Expliquer"), c"suggest")
+    let write = button(win, caption(c"document-edit-symbolic", "Rédiger"), c"suggest")
+    let ideas = button(win, caption(c"starred-symbolic", "Trouver des idées"), c"suggest")
+    Gtk.append(suggestions, explain)
+    Gtk.append(suggestions, write)
+    Gtk.append(suggestions, ideas)
+
+    let bottom = style(Gtk.box_new(1, 12), c"bottom")
+    Gtk.append(main, bottom)
+    let composer = style(Gtk.box_new(0, 8), c"composer")
+    Gtk.append(bottom, composer)
+    let input = Gtk.entry()
+    Gtk.hint(input, c"Écrivez votre message…")
+    Gtk.grow_x(input, 1)
+    let _ = Gtk.connect(input, c"activate", Gtk.action().raw(), win, 0, 0)
+    Gtk.append(composer, input)
+    let send = button(win, Gtk.icon(c"go-up-symbolic"), c"send")
+    let stop = button(win, Gtk.icon(c"media-playback-stop-symbolic"), c"stop")
+    Gtk.tip(send, c"Envoyer (Entrée)")
+    Gtk.tip(stop, c"Arrêter la génération (Échap)")
+    Gtk.set(win, c"stop", stop)
+    Gtk.set(win, c"fresh", fresh)
+    let keys = Gtk.keys()
+    Gtk.phase(keys, 1)
+    let _ = Gtk.connect(keys, c"key-pressed", Gtk.key().raw(), win, 0, 0)
+    Gtk.listen(win, keys)
+    Gtk.append(composer, send)
+    Gtk.append(composer, stop)
+    Gtk.show(stop, 0)
+    let resume = center(button(win, label("Revenir à la discussion active", c"caption"), c"return"))
+    Gtk.show(resume, 0)
+    Gtk.append(bottom, resume)
+    let footer = center(label("", c"footer"))
+    compact(footer, 70)
+    Gtk.append(bottom, footer)
+    Widgets { window: win, fresh, history, empty, model, file, folder, backend, tokens, content, hero,
+        explain, write, ideas, composer, input, send, stop, resume, footer }
+}
+
+fn new_page(w: Widgets, question: str, model: str, engine: str, tokens: i32) -> Page needs { Gtk } {
+    let line = Gtk.box_new(0, 8)
+    Gtk.append(line, Gtk.icon(c"chat-message-new-symbolic"))
+    let title = label(question, c"caption")
+    compact(title, 19)
+    Gtk.append(line, title)
+    let tab = button(w.window, line, c"chat")
+    Gtk.prepend(w.history, tab)
+    Gtk.show(w.empty, 0)
+    Gtk.css(tab, c"selected")
+    tooltip(tab, question)
+    let thread = style(Gtk.box_new(1, 12), c"dialogue")
+    let device = match engine { "cuda" => "CUDA", "vulkan" => "Vulkan", _ => "CPU" }
+    let heading = center(label("$model  ·  $device  ·  $tokens tokens max.", c"subtle"))
+    compact(heading, 55)
+    Gtk.append(thread, heading)
+    let scroll = scroller(thread)
+    let adj = Gtk.adjustment(scroll)
+    let _ = Gtk.connect(adj, c"changed", Gtk.follow().raw(), 0, 0, 0)
+    let _ = Gtk.add(w.content, scroll)
+    Gtk.page(w.content, scroll)
+    Page { scroll, thread, tab, adj }
+}
+
+fn turn(win: u64, page: Page, question: str) -> Reply needs { Gtk } {
+    Gtk.set(page.adj, c"follow", 1)
+    let block = style(Gtk.box_new(1, 10), c"turn")
+    Gtk.append(page.thread, block)
+    let prompt = paragraph(question, c"question")
+    Gtk.max_chars(prompt, 56)
+    Gtk.h(prompt, 2)
+    Gtk.append(block, prompt)
+    let line = Gtk.box_new(0, 8)
+    Gtk.append(block, line)
+    Gtk.append(line, bird(2))
+    let name = label("Colibri", c"author")
+    Gtk.grow_x(name, 1)
+    Gtk.append(line, name)
+    let spinner = Gtk.spinner()
+    Gtk.append(line, spinner)
+    Gtk.animate(spinner, 1)
+    let answer = paragraph("", c"answer")
+    let copy = button(win, Gtk.icon(c"edit-copy-symbolic"), c"copy")
+    Gtk.set(copy, c"copy", answer)
+    Gtk.tip(copy, c"Copier la réponse")
+    Gtk.show(copy, 0)
+    Gtk.append(line, copy)
+    Gtk.append(block, answer)
+    let stats = label("", c"metrics")
+    Gtk.wrap(stats, 1)
+    Gtk.wrap_mode(stats, 2)
+    Gtk.append(block, stats)
+    Reply { answer, stats, copy, spinner }
+}

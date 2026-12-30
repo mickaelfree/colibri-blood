@@ -1,0 +1,74 @@
+namespace desktop
+
+test "arguments preserve paths and do not invoke a shell" {
+    let path = "/models/test 'x'; $(echo unsafe) modèle.gguf"
+    let command = cli("/local/bin/blood", path, "vulkan", 45)
+    assert command.program == "/local/bin/blood"
+    assert command.args.len() == 7
+    assert command.args[0] == "chat"
+    assert command.args[1] == path
+    assert command.args[2] == "--tokens"
+    assert command.args[3] == "45"
+    assert command.args[4] == "--backend"
+    assert command.args[5] == "vulkan"
+    assert command.args[6] == "--stats"
+}
+
+test "one GUI message always produces one input line" {
+    assert clean_prompt("    Un\ndeux\r/quit   ") == "Un deux /quit"
+    assert clean_prompt("  \n ") == ""
+}
+
+test "stream keeps internal newlines and defers partial UTF-8" {
+    let raw: Vec<u8> = [65, 10, 0, 27, 195]
+    assert visible_reply(raw, false) == "A\n"
+    raw.push(169)
+    raw.push(10)
+    assert visible_reply(raw, true) == "A\né"
+    assert visible_reply("texte\n\n", true) == "texte\n"
+    assert visible_reply("😀", true) == "😀"
+}
+
+test "stats delimit a reply only after the complete diagnostic line" {
+    assert marker("init\nGenerated 3 tokens").is_empty()
+    assert marker("init\nGenerated 3 tokens\n") == "Generated 3 tokens"
+    assert marker("Context full. Shorten.\n") == "Context full. Shorten."
+    assert marker("other\n").is_empty()
+}
+
+test "performance reports retain first-token latency and decode throughput" {
+    let raw = "Generated 8 tokens | prompt + decode 2500 ms | first 800 ms | decode 4.12 tok/s | cache hits 5"
+    let shown = performance(raw)
+    assert shown.contains("8 tokens")
+    assert shown.contains("800 ms")
+    assert shown.contains("2500 ms")
+    assert shown.contains("4.12 tok/s")
+    assert !shown.contains("cache hits")
+}
+
+test "nonblocking receive and partial writes survive a full Linux pipe" {
+    provide { std.sys.Host } {
+        let line = ""
+        for _ in 0..8192 { line.push("bonjour αβγ!") }
+        line.push("\n")
+        let s = Session { program: "", model: "", pending: move line,
+            output: std.bytes.Bytes.new(), errors: std.bytes.Bytes.new() }
+        let proc = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+        })?
+        let child: Option<std.sys.IoChild> = .Some { value: move proc }
+        let started = std.sys.Clock.now()
+        while s.output.len() < s.pending.len() && std.sys.Clock.now() - started < 3000000000 {
+            if receive(mut child, mut s) ?? true { break }
+        }
+        close_child(move child)
+        assert s.output.to_str()? == s.pending
+        assert s.sent == s.pending.len()
+    }
+}
+
+test "the only markup comes from paired bold delimiters" {
+    assert emphasis("**Paris** & <span>") == "<b>Paris</b> &amp; &lt;span&gt;"
+    assert emphasis("Paris **est") == "Paris **est"
+    assert emphasis("un **mot** et **deux**") == "un <b>mot</b> et <b>deux</b>"
+}

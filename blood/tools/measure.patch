@@ -1,0 +1,19 @@
+--- a/olmoe.c
++++ b/olmoe.c
+@@ -2674,4 +2674,5 @@
+     const char *dp = getenv("DUMP");
+     FILE *df = dp && *dp ? fopen(dp, "wb") : NULL;
++    double t0b=now_s(), firstb=0;
+     float *logit = step(m, prompt, np, 0);          /* PREFILL */
+     int len = np;
+@@ -2682,8 +2683,10 @@
+         free(logit);
+         out[len++] = best;
++        if (s==0) firstb=now_s();
+         if (s == n_new - 1) break;
+         int one = best;
+         logit = step(m, &one, 1, len - 1);          /* DECODE */
+     }
++    fprintf(stderr,"MEASURE %.9f %.9f\n",firstb-t0b,now_s()-firstb);
+     if (df) fclose(df);
+ }

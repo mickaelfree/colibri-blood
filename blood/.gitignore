@@ -9,3 +9,6 @@
 /colibri
 
 /colibri-blood
+/gpu/.build/
+/libcolibri_*.so
+__pycache__/

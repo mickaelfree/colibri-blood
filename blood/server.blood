@@ -1,0 +1,213 @@
+namespace colibri
+
+// A single local client at a time. One bounded HTTP request per connection.
+// Keep the weights and accelerator cache alive, reset the sequence every time.
+priv struct LocalRequest { method: str, path: str, size: u64 }
+
+priv fn request_head(header: str, port: u64) -> LocalRequest fails { Problem } {
+    let lines = header.split("\r\n")
+    if lines.is_empty() || lines.len() > 64 { fail Problem { message: "invalid HTTP header" } }
+    let parts = lines[0].split(" ")
+    if parts.len() != 3 || (parts[2] != "HTTP/1.1" && parts[2] != "HTTP/1.0") {
+        fail Problem { message: "expected HTTP/1.x" }
+    }
+    let host = false
+    let json = false
+    let length: Option<u64> = .None
+    for i in 1..lines.len() {
+        let line = lines[i]
+        let colon = line.find(":") ?? 0
+        if colon == 0 { fail Problem { message: "invalid HTTP field" } }
+        let name = std.text.ascii_lower_str(line[..colon].clone())
+        if name != name.trim() { fail Problem { message: "invalid field name" } }
+        let value = std.text.ascii_lower_str(line[colon+1..].trim().clone())
+        if name == "host" {
+            if host || (value != "localhost:$port" && value != "127.0.0.1:$port") {
+                fail Problem { message: "expected loopback Host" }
+            }
+            host = true
+        } else if name == "content-length" {
+            if length.is_some() { fail Problem { message: "duplicate length" } }
+            let n = std.num.parse_u64(value) ?? 131073
+            if n > 131072 { fail Problem { message: "invalid body length" } }
+            length = .Some(n)
+        } else if name == "content-type" {
+            json = value == "application/json" || value.starts_with("application/json;")
+        } else if name == "transfer-encoding" || name == "origin" || name == "expect" {
+            fail Problem { message: "unsupported HTTP header" }
+        }
+    }
+    let size = length ?? 0
+    if !host || (parts[0] == "POST" && (!json || size == 0)) ||
+        (parts[0] == "GET" && size != 0) || (parts[0] != "GET" && parts[0] != "POST") {
+        fail Problem { message: "use GET or POST with a JSON body and Content-Length" }
+    }
+    LocalRequest { method: parts[0].clone(), path: parts[1].clone(), size }
+}
+
+priv fn request_read(fd: std.os.Fd, mut buf: std.bytes.Bytes, max: u64, since: u64)
+    needs { std.sys.Net, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    loop {
+        if std.sys.Clock.now() - since > 10000000000 || max == 0 {
+            fail Problem { message: "request timed out or too large" }
+        }
+        let n = std.sys.Net.recv_upto(fd, mut buf, max) catch {
+            std.sys.IoError { path, kind } => {
+                if kind != .WouldBlock { fail std.sys.IoError { path, kind } }
+                std.sys.Clock.sleep(std.time.millis(5))
+                continue
+            }
+        }
+        if n == 0 { fail Problem { message: "incomplete request" } }
+        return
+    }
+}
+
+priv fn end_turn(t: Tokenizer, c: Config) -> Option<u64> {
+    for item in t.added {
+        if item.text == "<end_of_turn>" || item.text == "<|eot_id|>" || item.text == "<|im_end|>" {
+            return .Some(item.id)
+        }
+    }
+    c.eos
+}
+
+priv fn api_chat(t: Tokenizer, c: Config, raw: std.json.Cursor) -> Vec<u64>
+    fails { std.json.Bad, Problem } {
+    let messages = raw.field("messages")?
+    let ids: Vec<u64> = []
+    let user = true
+    let system = ""
+    let i: u64 = 0
+    while messages.next_elem()? is .Some(m) {
+        let role = m.field("role")?.as_str()?
+        let content = m.field("content")?.as_str()?
+        if i == 0 && role == "system" {
+            system = "$content\n\n"
+        } else if role == "user" && user {
+            ids.append_move(instruct(t, c, "$system$content", ids.is_empty())?)
+            system = ""
+            user = false
+        } else if role == "assistant" && !user {
+            ids.append_move(encode(t, content)?)
+            if end_turn(t, c) is .Some(id) { ids.push(id) }
+            user = true
+        } else { fail Problem { message: "expected alternating text messages" } }
+        i += 1
+        if ids.len() >= c.limit || i > 256 { fail Problem { message: "conversation too long" } }
+    }
+    if user { fail Problem { message: "last message must be from the user" } }
+    move ids
+}
+
+priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings,
+    body: [u8], dialog: bool) -> str
+    needs { std.sys.Clock, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem, std.json.Bad } {
+    let doc = std.json.Cursor.new(body)
+    let raw = doc.next_doc()? ?? fail Problem { message: "empty request" }
+    if doc.next_doc()?.is_some() { fail Problem { message: "multiple JSON documents" } }
+    if raw.bool_or("stream", false)? || raw.u64_or("n", 1)? != 1 || raw.f64_or("temperature", 0.0)? != 0.0 {
+        fail Problem { message: "one greedy response per request, stream=false and temperature=0" }
+    }
+    let count = raw.u64_or("max_tokens", raw.u64_or("max_completion_tokens", settings.tokens)?)?
+    if count > m.config.limit { fail Problem { message: "invalid token count" } }
+    let ids = if dialog { api_chat(t, m.config, raw)? }
+        else { with_bos(m.config, encode(t, raw.field("prompt")?.as_str()?)?, true) }
+    check_prompt(m.config, ids, count, 0)?
+    reset(mut m)
+    let start = std.sys.Clock.now()
+    let id = prefill(mut m, files, ids)?
+    let first = std.sys.Clock.now()
+    let bytes: Vec<u8> = []
+    let n: u64 = 0
+    while n < count && !stop(t, m.config, id) {
+        bytes.append_copy(t.pieces[id])
+        n += 1
+        if n < count { id = forward(mut m, files, id, true)? }
+    }
+    if settings.stats { report(m, start, first, std.sys.Clock.now(), n) }
+    let text = std.json.encode(std.text.from_utf8_lossy(bytes))
+    let finish = if n == count { "length" } else { "stop" }
+    let kind = if dialog { "chat.completion" } else { "text_completion" }
+    let item = if dialog { "\"message\":{\"role\":\"assistant\",\"content\":$text}" } else { "\"text\":$text" }
+    let usage = "{\"prompt_tokens\":${ids.len()},\"completion_tokens\":$n,\"total_tokens\":${ids.len()+n}}"
+    let created = std.time.wall_ns() / 1000000000
+    "{\"id\":\"cmpl-$start\",\"model\":\"colibri-blood\",\"created\":$created,\"object\":\"$kind\",\"choices\":[{\"index\":0,$item,\"finish_reason\":\"$finish\"}],\"usage\":$usage}"
+}
+
+priv fn handle(fd: std.os.Fd, mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings)
+    -> str needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, Gpu, std.tasks.Tasks }
+    fails { Problem, std.sys.IoError, std.json.Bad } {
+    let buf = std.bytes.Bytes.new()
+    let start = std.sys.Clock.now()
+    let boundary = std.bytes.of_str("\r\n\r\n")
+    let at: u64 = 0
+    loop {
+        let room = 8192 - buf.len()
+        request_read(fd, mut buf, room, start)?
+        at = std.bytes.find(buf, 0, buf.len(), boundary)
+        if at < buf.len() { break }
+    }
+    let head = std.text.from_utf8_slice(buf.view_of()[..at]) ?? fail Problem { message: "invalid header encoding" }
+    let req = request_head(head, settings.port)?
+    let end = at + 4 + req.size
+    if buf.len() > end { fail Problem { message: "unexpected trailing data" } }
+    while buf.len() < end {
+        let room = end - buf.len()
+        request_read(fd, mut buf, room, start)?
+    }
+    if req.method == "GET" && req.path == "/health" { return r#"{"status":"ok"}"# }
+    if req.method == "GET" && req.path == "/v1/models" {
+        return r#"{"object":"list","data":[{"id":"colibri-blood","object":"model","owned_by":"local","created":0}]}"#
+    }
+    if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions") {
+        fail Problem { message: "unknown endpoint" }
+    }
+    completion(mut m, files, t, settings, buf.view_of()[at+4..end], req.path == "/v1/chat/completions")?
+}
+
+priv fn serve(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings)
+    needs { std.sys.Net, std.sys.Clock, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { std.sys.IoError } {
+    let address = std.sys.SocketAddr.localhost(settings.port.to_u16())
+    let listener = std.sys.Net.listen(address, std.sys.ListenOptions { backlog: 8 })?
+    defer std.sys.Net.close_quiet(move listener)
+    std.sys.Stdio.eprintln("Colibri Blood listening at http://127.0.0.1:${settings.port}/v1")
+    loop {
+        let fd = std.sys.Net.accept(listener)?
+        defer std.sys.Net.close_quiet(move fd)
+        std.sys.Net.set_nonblocking(fd, true) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Socket setup failed: ${kind.message()}")
+                continue
+            }
+        }
+        let status = "200 OK"
+        let body = handle(fd, mut m, files, t, settings) catch {
+            std.sys.IoError { .. } => continue,
+            std.json.Bad { .. } => {
+                status = "400 Bad Request"
+                r#"{"error":{"message":"invalid JSON or request fields"}}"#
+            },
+            Problem { message } => {
+                status = "400 Bad Request"
+                "{\"error\":{\"message\":${std.json.encode(message)}}}"
+            }
+        }
+        let reply = std.bytes.of_str("HTTP/1.1 $status\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body")
+        std.sys.Net.send(fd, reply) catch {
+            std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("Socket send failed: ${kind.message()}")
+        }
+    }
+}
+
+test "the local API requires a bounded unambiguous JSON request" {
+    let line = "POST /v1/completions HTTP/1.1\r\nHost: localhost:8080\r\nContent-Type: application/json"
+    let good = "$line\r\nContent-Length: 42"
+    assert request_head(good, 8080)?.size == 42
+    assert (try request_head(good, 9999)).is_err()
+    assert (try request_head(line, 8080)).is_err()
+    assert (try request_head("$good\r\nContent-Length: 42", 8080)).is_err()
+    assert (try request_head("$good\r\nTransfer-Encoding: chunked", 8080)).is_err()
+    assert (try request_head("$good\r\nOrigin: https://example.org", 8080)).is_err()
+    assert (try request_head("$line\r\nContent-Length: 131073", 8080)).is_err()
+}

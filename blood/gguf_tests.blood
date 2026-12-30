@@ -1,0 +1,278 @@
+namespace colibri
+
+priv fn gg_test_string(mut b: Vec<u8>, s: str) {
+    b.push_u64_le(s.len())
+    b.push_str(s)
+}
+
+priv fn gg_test_file(version: u32, second: u64) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("GGUF")
+    b.push_u32_le(version)
+    b.push_u64_le(2)
+    b.push_u64_le(4)
+    gg_test_string(mut b, "general.architecture")
+    b.push_u32_le(8)
+    gg_test_string(mut b, "olmoe")
+    gg_test_string(mut b, "olmoe.expert_count")
+    b.push_u32_le(4)
+    b.push_u32_le(2)
+    gg_test_string(mut b, "tokenizer.ggml.add_bos_token")
+    b.push_u32_le(7)
+    b.push(1)
+    gg_test_string(mut b, "tokenizer.ggml.tokens")
+    b.push_u32_le(9)
+    b.push_u32_le(8)
+    b.push_u64_le(2)
+    gg_test_string(mut b, "a")
+    gg_test_string(mut b, "b")
+    gg_test_string(mut b, "stack")
+    b.push_u32_le(3)
+    b.push_u64_le(32)
+    b.push_u64_le(1)
+    b.push_u64_le(2)
+    b.push_u32_le(8)
+    b.push_u64_le(0)
+    gg_test_string(mut b, "norm")
+    b.push_u32_le(1)
+    b.push_u64_le(1)
+    b.push_u32_le(0)
+    b.push_u64_le(second)
+    while b.len() % 32 != 0 { b.push(0) }
+    for i in 0..2 {
+        b.push_u16_le(0x4000)
+        for _ in 0..32 { b.push(if i == 0 { 1 } else { 253 }) }
+    }
+    while b.len() % 32 != 0 { b.push(0) }
+    b.push_u32_le(0x3f800000)
+    move b
+}
+
+test "GGUF v2 and v3 metadata, range reads and native dimension order" {
+    provide { std.sys.MemFs } {
+        for version in 2..4 {
+            std.sys.Fs.write("model", gg_test_file(version.to_u32(), 96))?
+            let g = gg_open("model")?
+            assert g.version == version && g.arch == "olmoe"
+            assert (g.nums.get("olmoe.expert_count") ?? 0) == 2
+            assert g.flags.get("tokenizer.ggml.add_bos_token") ?? false
+            assert g.tokens.len() == 2 && g.tokens[1] == "b"
+            let t = gg_tensor(g, "stack", [32, 1, 2])?
+            assert t.size == 68
+            assert gg_read(t, 32, 32)? == Vec.filled<f32>(32, -6.0)
+            assert gg_read(t, 0, 32)? == Vec.filled<f32>(32, 2.0)
+            assert gg_weights(g, "norm", [1])?[0] == 1.0
+            let unaligned: Option<Vec<f32>> = try gg_read(t, 1, 32)
+            assert unaligned.is_none()
+            let beyond: Option<Vec<f32>> = try gg_read(t, 32, 64)
+            assert beyond.is_none()
+            assert (try gg_tensor(g, "stack", [2, 1, 32])).is_err()
+        }
+    }
+}
+
+priv fn gg_test_rejected() needs { std.sys.Fs } fails { Problem } {
+    let bad: Option<GgFile> = try gg_open("bad")
+    if bad.is_some() { fail Problem { message: "expected invalid GGUF" } }
+}
+
+test "GGUF rejects unsupported versions, overflow, unaligned ranges, overlap and truncation" {
+    provide { std.sys.MemFs } {
+        let cases: Vec<u64> = [0, 32, 67, 128, std.u64.MAX]
+        for offset in cases {
+            std.sys.Fs.write("bad", gg_test_file(3, offset))?
+            gg_test_rejected()?
+        }
+        std.sys.Fs.write("bad", gg_test_file(1, 96))?
+        gg_test_rejected()?
+        let b = gg_test_file(3, 96)
+        for i in 0..b.len() {
+            std.sys.Fs.write("bad", b.slice(0, i))?
+            gg_test_rejected()?
+        }
+        b.put_u64_le(24, std.u64.MAX)
+        std.sys.Fs.write("bad", b)?
+        gg_test_rejected()?
+    }
+}
+
+test "GGUF block geometry and floating point types" {
+    assert gg_bytes(12, 512)? == 288
+    assert (try gg_bytes(12, 32)).is_err()
+    assert (try gg_bytes(0, std.u64.MAX)).is_err()
+    assert (try gg_bytes(19, 256)).is_err()
+    assert (try gg_decode([0, 0], 0, 1)).is_err()
+    assert gg_decode([0, 0, 128, 191], 0, 1)?[0] == -1.0
+    assert gg_decode([0, 192], 1, 1)?[0] == -2.0
+    assert gg_decode([128, 63], 30, 1)?[0] == 1.0
+}
+
+test "GGUF Q4_0 Q4_1 Q5_0 Q5_1 high bits and offsets" {
+    let kinds: Vec<u64> = [2, 3, 6, 7]
+    for k in kinds {
+        let raw = Vec.filled<u8>(gg_bytes(k, 32)?, 0)
+        raw.put_u16_le(0, 0x4000)
+        if k == 3 || k == 7 { raw.put_u16_le(2, 0xbc00) }
+        let at = raw.len() - 16
+        if k == 6 || k == 7 { raw.put_u32_le(at - 4, 0x80000001) }
+        raw[at] = 0x51
+        raw[at + 15] = 0xf0
+        let v = gg_decode(raw, k, 32)?
+        if k == 2 { assert v[0] == -14.0 && v[16] == -6.0 && v[31] == 14.0 }
+        if k == 3 { assert v[0] == 1.0 && v[16] == 9.0 && v[31] == 29.0 }
+        if k == 6 { assert v[0] == 2.0 && v[16] == -22.0 && v[31] == 30.0 }
+        if k == 7 { assert v[0] == 33.0 && v[16] == 9.0 && v[31] == 61.0 }
+    }
+}
+
+test "GGUF K quants and Q8_0 match the independent NumPy decoder" {
+    // c/tools/gguf_dequant.py on three deterministic blocks per type.
+    // Roll all float32 bit patterns into one checksum per tensor.
+    let kinds: Vec<u64> = [10, 11, 12, 13, 14, 8]
+    let refs: Vec<u64> = [2508450880, 1107656088, 864070895, 677862545, 3934905404, 2685024937]
+    for i in 0..kinds.len() {
+        let k = kinds[i]
+        let n: u64 = if k == 8 { 96 } else { 768 }
+        let raw: Vec<u8> = []
+        for j in 0..gg_bytes(k, n)? { raw.push(((17 + j * 197) % 256).to_u8()) }
+        let got = gg_decode(raw, k, n)?
+        let hash: u64 = 0
+        for x in got { hash = (hash * 31 + x.to_bits().to_u64()) % 4294967291 }
+        assert hash == refs[i]
+    }
+}
+
+test "GGUF Qwen splits digits individually and Llama 3 in threes" {
+    let g = gg_empty("", 3)
+    g.tokens = ["a", "1", "2", "12", "Ġ", "Ġa", "<|end|>"]
+    g.kinds = [1, 1, 1, 1, 1, 1, 3]
+    g.merges = ["1 2", "Ġ a"]
+    g.strings.insert("tokenizer.ggml.pre", "qwen2")
+    let qwen = gg_tokenizer(g, 7)?
+    let a: Vec<u64> = [5, 1, 2, 6]
+    assert encode(qwen, " a12<|end|>")? == a
+    assert qwen.added[0].special && qwen.pieces[5] == std.bytes.of_str(" a")
+    g.strings.insert("tokenizer.ggml.pre", "llama-bpe")
+    let b: Vec<u64> = [5, 3, 6]
+    assert encode(gg_tokenizer(g, 7)?, " a12<|end|>")? == b
+}
+
+test "GGUF SentencePiece uses scores, leftmost ties, literal specials and byte fallback" {
+    let g = gg_empty("", 3)
+    g.strings.insert("tokenizer.ggml.model", "llama")
+    g.flags.insert("tokenizer.ggml.add_space_prefix", false)
+    g.tokens = ["a", "b", "c", "ab", "bc", "▁", "▁a", "<x>", "<0xC3>", "<0xA9>"]
+    g.kinds = [1, 1, 1, 1, 1, 1, 1, 4, 6, 6]
+    g.scores = [-5.0, -5.0, -5.0, -2.0, -1.0, -5.0, -1.0, 0.0, 0.0, 0.0]
+    let t = gg_tokenizer(g, 10)?
+    let expected: Vec<u64> = [0, 4, 6, 7, 8, 9]
+    assert encode(t, "abc a<x>é")? == expected
+    assert t.pieces[6] == std.bytes.of_str(" a")
+    g.scores[3] = -1.0
+    let tie: Vec<u64> = [3, 2]
+    assert encode(gg_tokenizer(g, 10)?, "abc")? == tie
+}
+
+test "GGUF fused K dot matches explicit dequantization in lane order" (seed: u64) {
+    let n: u64 = 256 * (seed % 4 + 1)
+    let x = Vec.with_capacity<f32>(n)
+    for i in 0..n { x.push(((i * 193 + seed * 31) % 512).to_f32() / 133.0 - 2.0) }
+    for k in 12..15 {
+        let size = gg_bytes(k, n)?
+        let raw = Vec.with_capacity<u8>(size)
+        for i in 0..size { raw.push(((i * 197 + seed * 71) % 256).to_u8()) }
+        // Keep the block scales finite while varying signs and exponents.
+        let stride = gg_bytes(k, 256)?
+        for i in 0..(n / 256) {
+            let at = i * stride
+            if k == 14 { raw.put_u16_le(at + 208, 0x9876) }
+            else {
+                raw.put_u16_le(at, 0x3845)
+                raw.put_u16_le(at + 2, 0x12ff)
+            }
+        }
+        let expected = dot(gg_decode(raw, k, n)?, 0, x)
+        assert gg_dot(raw, k, x) == expected
+    }
+}
+
+test "GGUF Q8_1 and Q8_K skip the auxiliary block sums" {
+    let a = Vec.filled<u8>(36, 0)
+    a.put_u16_le(0, 0x3c00)
+    a.put_u16_le(2, 0xbe00)
+    a[4] = 128
+    a[35] = 127
+    let x = gg_decode(a, 9, 32)?
+    assert x.len() == 32 && x[0] == -128.0 && x[31] == 127.0
+    let b = Vec.filled<u8>(292, 255)
+    b.put_u32_le(0, 0x3f000000)
+    b[4] = 2
+    b[259] = 250
+    let y = gg_decode(b, 15, 256)?
+    assert y.len() == 256 && y[0] == 1.0 && y[255] == -3.0
+}
+
+test "GGUF Tekken keeps case boundaries and rejects malformed merges" {
+    let g = gg_empty("", 3)
+    g.tokens = ["a", "B", "aB", "Ba"]
+    g.merges = ["a B", "B a"]
+    g.strings.insert("tokenizer.ggml.pre", "tekken")
+    let ids: Vec<u64> = [0, 3]
+    assert encode(gg_tokenizer(g, 4)?, "aBa")? == ids
+    g.merges = ["a q"]
+    let unknown: Option<Tokenizer> = try gg_tokenizer(g, 4)
+    assert unknown.is_none()
+    g.merges = ["invalid"]
+    let invalid: Option<Tokenizer> = try gg_tokenizer(g, 4)
+    assert invalid.is_none()
+}
+
+priv fn gg_test_part(no: u32, name: str) -> Vec<u8> {
+    let b: Vec<u8> = []
+    b.push_str("GGUF")
+    b.push_u32_le(3)
+    b.push_u64_le(1)
+    b.push_u64_le(if no == 0 { 4 } else { 3 })
+    if no == 0 {
+        gg_test_string(mut b, "general.architecture")
+        b.push_u32_le(8)
+        gg_test_string(mut b, "llama")
+    }
+    gg_test_string(mut b, "split.no")
+    b.push_u32_le(2)
+    b.push_u16_le(no.to_u16())
+    gg_test_string(mut b, "split.count")
+    b.push_u32_le(2)
+    b.push_u16_le(2)
+    gg_test_string(mut b, "split.tensors.count")
+    b.push_u32_le(5)
+    b.push_u32_le(2)
+    gg_test_string(mut b, name)
+    b.push_u32_le(1)
+    b.push_u64_le(1)
+    b.push_u32_le(0)
+    b.push_u64_le(0)
+    while b.len() % 32 != 0 { b.push(0) }
+    b.push_u32_le(if no == 0 { 0x3f800000 } else { 0x40000000 })
+    move b
+}
+
+test "split GGUF resolves sibling shards and rejects duplicates and missing files" {
+    provide { std.sys.MemFs } {
+        let first = "tiny-00001-of-00002.gguf"
+        let second = "tiny-00002-of-00002.gguf"
+        std.sys.Fs.write(first, gg_test_part(0, "a"))?
+        let missing: Option<GgFile> = try gg_open(first)
+        assert missing.is_none()
+        std.sys.Fs.write(second, gg_test_part(1, "b"))?
+        let g = gg_open(first)?
+        assert g.paths.len() == 2 && g.entries.len() == 2 && g.bases[1] > 0
+        assert gg_tensor(g, "b", [1])?.file == 1
+        assert gg_weights(g, "b", [1])?[0] == 2.0
+        let wrong: Option<GgFile> = try gg_open(second)
+        assert wrong.is_none()
+        std.sys.Fs.write(second, gg_test_part(1, "a"))?
+        let duplicate: Option<GgFile> = try gg_open(first)
+        assert duplicate.is_none()
+    }
+}

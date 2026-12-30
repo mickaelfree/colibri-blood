@@ -234,3 +234,6 @@ desktop/src-tauri/version.json
 # Generated-fixture runner
 c/tests/qwen38_ple_cache_bench
 c/tests/qwen38_ple_cache_bench.exe
+
+# Local Blood builds
+/dist-blood/

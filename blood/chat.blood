@@ -1,22 +1,56 @@
 namespace colibri
 
+priv fn with_bos(c: Config, move tokens: Vec<u64>, first: bool) -> Vec<u64> {
+    if first && c.add_bos {
+        if c.bos is .Some(id) {
+            if tokens.is_empty() || tokens[0] != id {
+                let result: Vec<u64> = [id]
+                result.append_move(move tokens)
+                return move result
+            }
+        }
+    }
+    move tokens
+}
+
+priv fn has_marker(t: Tokenizer, name: str) -> bool {
+    for tok in t.added { if tok.text == name { return true } }
+    false
+}
+
 // allenai/OLMoE-1B-7B-0125-Instruct's BOS and EOS share the same token.
-priv fn instruct(t: Tokenizer, text: str, first: bool) -> Vec<u64> fails { Problem } {
+priv fn instruct(t: Tokenizer, c: Config, text: str, first: bool) -> Vec<u64> fails { Problem } {
     if text.trim().is_empty() { fail Problem { message: "empty question" } }
     let prefix = if first { "|||IP_ADDRESS|||" } else { "\n" }
-    encode(t, "$prefix<|user|>\n$text\n<|assistant|>\n")?
+    let sep = if first { "" } else { "\n" }
+    let formatted = match c.arch {
+        "qwen2" | "qwen3" | "qwen3moe" | "qwen35" | "qwen35moe" => "${sep}<|im_start|>user\n$text<|im_end|>\n<|im_start|>assistant\n",
+        "gemma3" => "${sep}<start_of_turn>user\n$text<end_of_turn>\n<start_of_turn>model\n",
+        "mistral3" => "[INST]$text[/INST]",
+        "llama" => if has_marker(t, "<|start_header_id|>") {
+            "<|start_header_id|>user<|end_header_id|>\n\n$text<|eot_id|><|start_header_id|>assistant<|end_header_id|>\n\n"
+        } else { "[INST] $text [/INST]" },
+        _ => "$prefix<|user|>\n$text\n<|assistant|>\n"
+    }
+    with_bos(c, encode(t, formatted)?, first)
 }
 
 priv fn stop(t: Tokenizer, c: Config, id: u64) -> bool {
     if c.eos is .Some(eos) { if id == eos { return true } }
-    for item in t.added { if item.special && item.id == id { return true } }
+    for item in t.added {
+        if item.id == id && (item.text == "<end_of_turn>" || item.text == "<|im_end|>" ||
+           item.text == "<|endoftext|>" || item.text == "<|eot_id|>" || item.text == "<|end_of_text|>" ||
+           (c.arch == "olmoe" && item.special)) { return true }
+    }
     false
 }
 
-priv fn respond(mut m: Model, t: Tokenizer, ids: Vec<u64>, settings: Settings, remember: bool)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+priv fn respond(mut m: Model, files: [std.ReadMap], t: Tokenizer, ids: Vec<u64>, settings: Settings, remember: bool)
+    needs { std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let start = std.sys.Clock.now()
-    let next = prefill(mut m, ids)?
+    let next = prefill(mut m, files, ids)?
+    let first = std.sys.Clock.now()
+    let finished = first
     let steps: u64 = 0
     while steps < settings.tokens && !stop(t, m.config, next) {
         let piece = t.pieces[next]
@@ -31,15 +65,21 @@ priv fn respond(mut m: Model, t: Tokenizer, ids: Vec<u64>, settings: Settings, r
             std.sys.Stdio.write_out(safe)?
         } else { std.sys.Stdio.write_out(piece)? }
         steps += 1
+        finished = std.sys.Clock.now()
         if steps < settings.tokens || remember {
-            next = forward(mut m, next, steps < settings.tokens)?
+            next = forward(mut m, files, next, steps < settings.tokens)?
         }
     }
     if remember && m.position < m.config.limit {
-        if m.config.eos is .Some(eos) { let _ = forward(mut m, eos, false)? }
+        if steps < settings.tokens {
+            let _ = forward(mut m, files, next, false)?
+        } else {
+            let end = end_turn(t, m.config)
+            if end is .Some(eos) { let _ = forward(mut m, files, eos, false)? }
+        }
     }
     std.sys.Stdio.write_out("\n")?
-    if settings.stats { report(m, start, steps) }
+    if settings.stats { report(m, start, first, finished, steps) }
 }
 
 priv fn reset(mut m: Model) {
@@ -47,11 +87,17 @@ priv fn reset(mut m: Model) {
         block.keys.clear()
         block.values.clear()
     }
+    for state in mut m.gg {
+        for h in mut state.kv {
+            h.k.clear()
+            h.v.clear()
+        }
+    }
     m.position = 0
 }
 
-priv fn chat(mut m: Model, t: Tokenizer, settings: Settings)
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+priv fn chat(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings)
+    needs { std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
     let tty = std.sys.Stdio.is_tty(0)
     let line: Vec<u8> = []
     if tty { std.sys.Stdio.write_out("Colibri Blood · /reset · /quit\n> ")? }
@@ -71,11 +117,11 @@ priv fn chat(mut m: Model, t: Tokenizer, settings: Settings)
             if text == "/reset" {
                 reset(mut m)
             } else if !text.is_empty() {
-                let ids = instruct(t, text, m.position == 0)?
+                let ids = instruct(t, m.config, text, m.position == 0)?
                 if ids.len() + settings.tokens + m.position > m.config.limit {
                     std.sys.Stdio.eprintln("Context full. Use /reset or shorten the question.")
                 } else {
-                    respond(mut m, t, ids, settings, true)?
+                    respond(mut m, files, t, ids, settings, true)?
                 }
             }
             if tty && !eof { std.sys.Stdio.write_out("> ")? }

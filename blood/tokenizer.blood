@@ -7,7 +7,8 @@ priv struct Merge { rank: u64, id: u64 }
 priv struct Added { text: str, id: u64, special: bool }
 priv struct Tokenizer {
     unicode: Unicode,
-    bytes: Vec<u64>, pieces: Vec<Vec<u8>>, pairs: Map<u64, Merge>, added: Vec<Added>
+    bytes: Vec<u64>, pieces: Vec<Vec<u8>>, pairs: Map<u64, Merge>, added: Vec<Added>,
+    gg: Option<GgEncoding> = .None
 }
 
 priv fn byte_alphabet() -> Map<u32, u8> {
@@ -155,6 +156,7 @@ priv fn ordinary(t: Tokenizer, s: str, mut out: Vec<u64>) fails { Problem } {
 priv fn encode(t: Tokenizer, input: str) -> Vec<u64> fails { Problem } {
     if input.len() > 131072 { fail Problem { message: "prompt too long" } }
     let s = normalize(t.unicode, input)
+    if t.gg is .Some(spec) { return gg_encode(t, spec, s)? }
     let out: Vec<u64> = []
     let start: u64 = 0
     let at: u64 = 0

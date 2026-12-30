@@ -1,0 +1,137 @@
+namespace colibri
+
+// GGML block layouts follow c/tools/gguf_dequant.py. Only accept types
+// decoded here, even if the table reader recognizes a newer wire format.
+priv fn gg_layout(dtype: u64) -> gguf.BlockLayout fails { Problem } {
+    if dtype <= 3 || (dtype >= 6 && dtype <= 15) || dtype == 30 {
+        if gguf.block_layout(dtype.to_u32()) is .Some(layout) { return layout }
+    }
+    fail Problem { message: "unsupported GGML type $dtype" }
+}
+
+priv fn gg_bytes(dtype: u64, count: u64) -> u64 fails { Problem } {
+    let layout = gg_layout(dtype)?
+    if count % layout.elements != 0 || count / layout.elements > std.u64.MAX / layout.bytes {
+        fail Problem { message: "invalid block size for GGML type $dtype" }
+    }
+    count / layout.elements * layout.bytes
+}
+
+@inline
+priv fn gg_half(raw: [u8], at: u64) -> f32 {
+    std.f16.from_bits(std.bytes.load_u16_le(raw, at)).to_f32()
+}
+
+@inline
+priv fn gg_signed(byte: u8) -> f32 {
+    if byte >= 128 { byte.to_f32() - 256.0 } else { byte.to_f32() }
+}
+
+// Q4_0 / Q5_0 have a fixed zero point. Q4_1 / Q5_1 store an
+// additional half-precision offset. The high bit plane precedes qs.
+priv fn gg_legacy(raw: [u8], dtype: u64, mut out: Vec<f32>) {
+    let affine = dtype == 3 || dtype == 7
+    let five = dtype == 6 || dtype == 7
+    let d = gg_half(raw, 0)
+    let m: f32 = if affine { gg_half(raw, 2) } else { 0.0 }
+    let center: f32 = if affine { 0.0 } else if five { 16.0 } else { 8.0 }
+    let at = raw.len() - 16
+    let high: u32 = if five { std.bytes.load_u32_le(raw, at - 4) } else { 0 }
+    for i in 0..32 {
+        let q = (raw[at + i % 16] >> ((i / 16) * 4).to_u8()) & 15
+        let hi = ((high >> i.to_u32()) & 1) << 4
+        out.push(d * ((q.to_u32() | hi).to_f32() - center) + m)
+    }
+}
+
+// Q2_K and Q3_K arrange the two low bits in four planes per 128 values.
+// Q3_K adds a sign mask and sixteen packed 6-bit group scales.
+priv fn gg_k23(raw: [u8], three: bool, mut out: Vec<f32>) {
+    let d = gg_half(raw, if three { 108 } else { 80 })
+    let start: u64 = if three { 32 } else { 16 }
+    for group in 0..16 {
+        let scale: f32 = 0.0
+        let bias: f32 = 0.0
+        if three {
+            let lo = (raw[96 + group % 8] >> (group / 8 * 4).to_u8()) & 15
+            let hi = (raw[104 + group % 4] >> (group / 4 * 2).to_u8()) & 3
+            scale = d * ((lo | (hi << 4)).to_f32() - 32.0)
+        } else {
+            scale = d * (raw[group] & 15).to_f32()
+            bias = gg_half(raw, 82) * (raw[group] >> 4).to_f32()
+        }
+        let shift = (group / 2 % 4 * 2).to_u8()
+        for i in 0..16 {
+            let col = group % 2 * 16 + i
+            let q = (raw[start + group / 8 * 32 + col] >> shift) & 3
+            let value = q.to_f32()
+            if three && ((raw[col] >> (group / 2).to_u8()) & 1) == 0 { value -= 4.0 }
+            out.push(scale * value - bias)
+        }
+    }
+}
+
+// Q4_K / Q5_K share a twelve-byte table of 6-bit scales and minima.
+// The high two bits of each of the first eight bytes belong to groups 4..7.
+priv fn gg_k45(raw: [u8], five: bool, mut out: Vec<f32>) {
+    let d = gg_half(raw, 0)
+    let minimum = gg_half(raw, 2)
+    for group in 0..8 {
+        let col = group % 4
+        let a = raw[4 + col]
+        let b = raw[8 + col]
+        let c = raw[12 + col]
+        let scale = d * (if group < 4 { a & 63 } else { (c & 15) | ((a >> 6) << 4) }).to_f32()
+        let bias = minimum * (if group < 4 { b & 63 } else { (c >> 4) | ((b >> 6) << 4) }).to_f32()
+        let start = raw.len() - 128 + group / 2 * 32
+        let shift = (group % 2 * 4).to_u8()
+        for i in 0..32 {
+            let q = (raw[start + i] >> shift) & 15
+            if five { q = q | (((raw[16 + i] >> group.to_u8()) & 1) << 4) }
+            out.push(scale * q.to_f32() - bias)
+        }
+    }
+}
+
+priv fn gg_k6(raw: [u8], mut out: Vec<f32>) {
+    let d = gg_half(raw, 208)
+    for group in 0..16 {
+        let scale = d * gg_signed(raw[192 + group])
+        let lo_at = group / 8 * 64 + group % 4 * 16
+        let hi_at = 128 + group / 8 * 32 + group % 2 * 16
+        let lo_shift = (group / 4 % 2 * 4).to_u8()
+        let hi_shift = (group / 2 % 4 * 2).to_u8()
+        for i in 0..16 {
+            let lo = (raw[lo_at + i] >> lo_shift) & 15
+            let hi = (raw[hi_at + i] >> hi_shift) & 3
+            out.push(scale * ((lo | (hi << 4)).to_f32() - 32.0))
+        }
+    }
+}
+
+priv fn gg_decode(raw: [u8], dtype: u64, count: u64) -> Vec<f32> fails { Problem } {
+    if gg_bytes(dtype, count)? != raw.len() { fail Problem { message: "GGUF tensor byte count mismatch" } }
+    if dtype == 0 { return unpack(raw, .F32) }
+    if dtype == 1 { return unpack(raw, .F16) }
+    if dtype == 30 { return unpack(raw, .BF16) }
+    let layout = gg_layout(dtype)?
+    let out = Vec.with_capacity<f32>(count)
+    for i in 0..(raw.len() / layout.bytes) {
+        let at = i * layout.bytes
+        let block = raw[at..at + layout.bytes]
+        match dtype {
+            2 | 3 | 6 | 7 => gg_legacy(block, dtype, mut out),
+            8 | 9 | 15 => {
+                let d = if dtype == 15 { std.f32.from_bits(std.bytes.load_u32_le(block, 0)) }
+                    else { gg_half(block, 0) }
+                let start: u64 = if dtype == 8 { 2 } else { 4 }
+                for j in 0..layout.elements { out.push(d * gg_signed(block[start + j])) }
+            },
+            10 | 11 => gg_k23(block, dtype == 11, mut out),
+            12 | 13 => gg_k45(block, dtype == 13, mut out),
+            14 => gg_k6(block, mut out),
+            _ => fail Problem { message: "unsupported GGML type $dtype" }
+        }
+    }
+    move out
+}

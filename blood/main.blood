@@ -1,23 +1,24 @@
 namespace colibri
 
 priv const HELP: str = """
-Colibri Blood 0.1  /  OLMoE CPU
+Colibri Blood 0.2  /  CPU, CUDA, Vulkan
   colibri-blood convert HF_MODEL NEW_DIRECTORY
   colibri-blood info MODEL
   colibri-blood encode MODEL "text"
   colibri-blood generate MODEL "prompt" [--tokens N] [--cache N] [--stats]
   colibri-blood ask MODEL "question" [options]
   colibri-blood chat MODEL [options]
+  colibri-blood serve MODEL [--port 8080] [options]
   colibri-blood ids MODEL '[510,5347,273,6181,310]' [options]
   colibri-blood verify MODEL ref.json [--cache N] [--stats]
 
-MODEL is a directory of merged Colibri int8 safetensors.
-Greedy decoding. Default 64 tokens and 4 cached experts per layer.
+MODEL is a directory of Colibri int8 OLMoE safetensors or a .gguf file (first shard for split models).
+--gpu-mib N sets the GGUF weight residency cutoff (default 2560 MiB).
+Select --backend cpu|cuda|vulkan. Greedy decoding. Default 64 tokens and 4 cached experts per layer.
 In chat, use /reset to forget the conversation and /quit to exit.
 """
 
-@derive(Copy)
-priv struct Settings { tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
+priv struct Settings { backend: str = "cpu", port: u64 = 8080, gpu_mib: u64 = 2560, tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
 
 priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Problem } {
     let settings = Settings { capacity: std.num.min(c.experts, 4), tokens: std.num.min(c.limit, 64) }
@@ -30,9 +31,18 @@ priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Probl
             continue
         }
         if i >= args.len() { fail Problem { message: "unexpected or incomplete option $flag" } }
+        if flag == "--backend" {
+            settings.backend = args[i].clone()
+            i += 1
+            continue
+        }
         let n = std.num.parse_u64(args[i]) ?? 0
-        if flag == "--cache" && n >= 1 && n <= c.experts {
+        if flag == "--cache" && !args[1].ends_with(".gguf") && n >= 1 && n <= c.experts {
             settings.capacity = n
+        } else if flag == "--port" && args[0] == "serve" && n > 0 && n <= 65535 {
+            settings.port = n
+        } else if flag == "--gpu-mib" && args[1].ends_with(".gguf") && n >= 1 && n <= 1048576 {
+            settings.gpu_mib = n
         } else if flag == "--tokens" && n >= 1 && n <= c.limit && args[0] != "verify" {
             settings.tokens = n
         } else {
@@ -53,40 +63,47 @@ priv fn check_prompt(c: Config, ids: [u64], count: u64, position: u64) fails { P
     }
 }
 
-priv fn prefill(mut m: Model, ids: [u64]) -> u64
-    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+priv fn prefill(mut m: Model, files: [std.ReadMap], ids: [u64]) -> u64
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
     let next: u64 = 0
-    for i in 0..ids.len() { next = forward(mut m, ids[i], i + 1 == ids.len())? }
+    for i in 0..ids.len() { next = forward(mut m, files, ids[i], i + 1 == ids.len())? }
     next
 }
 
-priv fn report(m: Model, started: u64, steps: u64)
-    needs { std.sys.Stdio, std.sys.Clock } {
+priv fn report(m: Model, started: u64, first: u64, finished: u64, steps: u64)
+    needs { std.sys.Stdio } {
     let hits: u64 = 0
     let misses: u64 = 0
     for block in m.blocks {
         hits += block.cache.hits
         misses += block.cache.misses
     }
-    let ms = (std.sys.Clock.now() - started) / 1000000
-    std.sys.Stdio.eprintln("Generated $steps tokens | prompt + decode ${ms} ms | cache hits $hits, misses $misses (session)")
+    let ms = (finished - started) / 1000000
+    let ttft = (first - started) / 1000000
+    let delta = finished - first
+    let rate = if delta == 0 || steps <= 1 { 0 } else { (steps - 1) * 100000000000 / delta }
+    let hundredths = rate % 100
+    let pad = if hundredths < 10 { "0" } else { "" }
+    let suffix = if m.blocks.is_empty() { "" } else { " | cache hits $hits, misses $misses (session)" }
+    std.sys.Stdio.eprintln("Generated $steps tokens | prompt + decode ${ms} ms | first $ttft ms | decode ${rate / 100}.$pad$hundredths tok/s$suffix")
 }
 
-priv fn by_id(mut m: Model, ids: Vec<u64>, count: u64, stats: bool) -> Vec<u64>
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+priv fn by_id(mut m: Model, files: [std.ReadMap], ids: Vec<u64>, count: u64, stats: bool) -> Vec<u64>
+    needs { std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem } {
     let start = std.sys.Clock.now()
-    let next = prefill(mut m, ids)?
+    let next = prefill(mut m, files, ids)?
+    let first = std.sys.Clock.now()
     let result: Vec<u64> = []
     for i in 0..count {
         result.push(next)
-        if i + 1 < count { next = forward(mut m, next, true)? }
+        if i + 1 < count { next = forward(mut m, files, next, true)? }
     }
-    if stats { report(m, start, count) }
+    if stats { report(m, start, first, std.sys.Clock.now(), count) }
     move result
 }
 
-priv fn numeric(command: str, arg: str, dir: Directory, c: Config, settings: Settings) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError, std.json.Bad } {
+priv fn numeric(command: str, arg: str, mut m: Model, files: [std.ReadMap], settings: Settings) -> u8
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError, std.json.Bad } {
     let ids: Vec<u64> = []
     let full: Vec<u64> = []
     let count = settings.tokens
@@ -103,9 +120,8 @@ priv fn numeric(command: str, arg: str, dir: Directory, c: Config, settings: Set
     } else {
         ids = std.json.decode<Vec<u64>>(arg)?
     }
-    check_prompt(c, ids, count, 0)?
-    let m = load_model(dir, c, settings.capacity)?
-    let result = by_id(mut m, ids, count, settings.stats)?
+    check_prompt(m.config, ids, count, 0)?
+    let result = by_id(mut m, files, ids, count, settings.stats)?
     std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
     if command == "verify" {
         let matches: u64 = 0
@@ -125,19 +141,20 @@ priv fn text_model(folder: str, c: Config) -> Tokenizer
 }
 
 priv fn run(args: Vec<str>) -> u8
-    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError, std.json.Bad } {
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError, std.json.Bad } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" {
         std.sys.Stdio.write_out("$HELP\n")?
         return 0
     }
     let command = args[0]
     let start: u64 = match command {
-        "info" | "chat" => 2,
+        "info" | "chat" | "serve" => 2,
         "convert" | "verify" | "ids" | "ask" | "generate" | "encode" => 3,
         _ => fail Problem { message: "unknown command $command. Try --help" }
     }
     if args.len() < start { fail Problem { message: "missing argument. Try --help" } }
     let folder = args[1]
+    if folder.ends_with(".gguf") { return run_gg(args, start)? }
     let c = config(std.sys.Fs.read_regular_bounded(std.path.join(folder, "config.json"), 1048576)?)?
     if command == "convert" {
         if args.len() != 3 { fail Problem { message: "expected two directories" } }
@@ -158,38 +175,87 @@ priv fn run(args: Vec<str>) -> u8
         let slot = 3 * c.dim * c.inner + 4 * (2 * c.inner + c.dim)
         let mib = (slot * settings.capacity * c.layers + 1048575) / 1048576
         std.sys.Stdio.write_out("OLMoE int8 | ${c.layers} layers | ${c.heads} heads | ${c.dim} hidden | ${c.top}/${c.experts} experts\n")?
-        std.sys.Stdio.write_out("${dir.entries.len()} tensors | ${c.vocab} vocabulary | ${c.limit} context | expert cache up to $mib MiB\n")?
+        std.sys.Stdio.write_out("${dir.entries.len()} tensors | ${c.vocab} vocabulary | ${c.limit} context | GPU expert slots up to $mib MiB, CPU weights memory mapped\n")?
         return 0
     }
+    let maps = map_shards(dir.paths)?
+    defer unmap(move maps)
+    let device = gpu_open(settings.backend)?
+    defer gpu_close(device)
+    let files = maps.view_linear()
+    let m = load_model(dir, files, c, settings.capacity)?
+    m.device = device
     if command == "verify" || command == "ids" {
-        return numeric(command, args[2], dir, c, settings)?
+        return numeric(command, args[2], mut m, files, settings)?
     }
-    let tok = text_model(folder, c)?
-    if command == "chat" {
-        let m = load_model(dir, c, settings.capacity)?
-        chat(mut m, tok, settings)?
+    converse(args, mut m, files, text_model(folder, c)?, settings)?
+}
+
+priv fn run_gg(args: Vec<str>, start: u64) -> u8
+    needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError, std.json.Bad } {
+    let command = args[0]
+    if command == "convert" { fail Problem { message: "GGUF files can be used directly" } }
+    let g = gg_open(args[1])?
+    if command == "info" {
+        if args.len() != 2 { fail Problem { message: "info takes one GGUF file" } }
+        let a = g.arch
+        let layers = g.nums.get("$a.block_count") ?? 0
+        let hidden = g.nums.get("$a.embedding_length") ?? 0
+        let heads = g.nums.get("$a.attention.head_count") ?? 0
+        std.sys.Stdio.write_out("GGUF v${g.version} | ${g.paths.len()} file(s) | $a | $layers layers | $heads heads | $hidden hidden | ${g.entries.len()} tensors | ${g.tokens.len()} tokens\n")?
+        return 0
+    }
+    let c = gg_config(g)?
+    let settings = options(args, start, c)?
+    if command == "encode" {
+        if args.len() != start { fail Problem { message: "encode takes a single prompt" } }
+        let ids = encode(gg_tokenizer(g, c.vocab)?, args[2])?
+        std.sys.Stdio.write_out("${std.json.encode(ids)}\n")?
+        return 0
+    }
+    let maps = map_shards(g.paths)?
+    defer unmap(move maps)
+    let device = gpu_open(settings.backend)?
+    defer gpu_close(device)
+    let files = maps.view_linear()
+    let m = gg_model(move g, files, c, device, settings.gpu_mib)?
+    if command == "verify" || command == "ids" {
+        return numeric(command, args[2], mut m, files, settings)?
+    }
+    let tok = gg_tokenizer(m.gg[0].file, c.vocab)?
+    converse(args, mut m, files, tok, settings)?
+}
+
+priv fn converse(args: Vec<str>, mut m: Model, files: [std.ReadMap], tok: Tokenizer, settings: Settings) -> u8
+    needs { std.sys.Net, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let command = args[0]
+    if command == "serve" {
+        serve(mut m, files, tok, settings)?
+    } else if command == "chat" {
+        chat(mut m, files, tok, settings)?
     } else {
-        let ids = if command == "ask" { instruct(tok, args[2], true)? } else { encode(tok, args[2])? }
-        check_prompt(c, ids, settings.tokens, 0)?
-        let m = load_model(dir, c, settings.capacity)?
-        respond(mut m, tok, ids, settings, false)?
+        let ids = if command == "ask" { instruct(tok, m.config, args[2], true)? } else { with_bos(m.config, encode(tok, args[2])?, true) }
+        check_prompt(m.config, ids, settings.tokens, 0)?
+        respond(mut m, files, tok, ids, settings, false)?
     }
     0
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    run(std.os.args()) catch {
-        Problem { message } => {
-            std.sys.Stdio.eprintln("colibri-blood: $message")
-            2
-        },
-        std.sys.IoError { path, kind } => {
-            std.sys.Stdio.eprintln("colibri-blood: $path ${kind.message()}")
-            2
-        },
-        std.json.Bad { at, expected, .. } => {
-            std.sys.Stdio.eprintln("colibri-blood: invalid JSON at byte $at, expected $expected")
-            2
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
+    provide { Gpu, std.tasks.PoolTasks } {
+        run(std.os.args()) catch {
+            Problem { message } => {
+                std.sys.Stdio.eprintln("colibri-blood: $message")
+                2
+            },
+            std.sys.IoError { path, kind } => {
+                std.sys.Stdio.eprintln("colibri-blood: $path ${kind.message()}")
+                2
+            },
+            std.json.Bad { at, expected, .. } => {
+                std.sys.Stdio.eprintln("colibri-blood: invalid JSON at byte $at, expected $expected")
+                2
+            }
         }
     }
 }

@@ -1,0 +1,339 @@
+namespace colibri
+
+// GGUF projections keep their compact on-disk representation. Only an embedding
+// row, normalization vectors and the active experts are needed at each step.
+priv struct History { k: Vec<f32>, v: Vec<f32> }
+priv struct Transformer {
+    file: GgFile, kv: Vec<History>, width: u64, kv_heads: u64, window: u64,
+    local_theta: f32, factor: f32, original: u64, style: str, interleaved: bool,
+    head: str, temperature: f32, freqs: Vec<f32>, rotated: u64, budget: u64
+}
+
+priv fn gg_config(g: GgFile) -> Config fails { Problem } {
+    let a = g.arch
+    if a != "olmoe" && a != "qwen2" && a != "qwen3" && a != "qwen3moe" &&
+       a != "qwen35" && a != "qwen35moe" && a != "llama" && a != "mistral3" && a != "gemma3" {
+        fail Problem { message: "unsupported GGUF architecture $a" }
+    }
+    let d = g.nums.get("$a.embedding_length") ?? 0
+    let layers = g.nums.get("$a.block_count") ?? 0
+    let extra = g.nums.get("$a.nextn_predict_layers") ?? 0
+    if extra >= layers { fail Problem { message: "invalid number of prediction layers" } }
+    layers -= extra
+    let heads = g.nums.get("$a.attention.head_count") ?? 0
+    let experts = g.nums.get("$a.expert_count") ?? 0
+    let top = g.nums.get("$a.expert_used_count") ?? 0
+    let limit = g.nums.get("$a.context_length") ?? 4096
+    let eps = g.floats.get("$a.attention.layer_norm_rms_epsilon") ?? 0.00001
+    let theta = g.floats.get("$a.rope.freq_base") ?? 10000.0
+    let .Some(embed) = g.entries.get_view("token_embd.weight") else {
+        fail Problem { message: "missing token embeddings" }
+    }
+    if embed.dims.len() != 2 || embed.dims[0] != d || embed.dims[1] > 1048576 ||
+        embed.dims[1] == 0 || d == 0 || d > 32768 || layers == 0 || layers > 512 ||
+        heads < 1 || heads > 512 || top > experts || experts > 4096 || limit < 1 ||
+        (experts > 0 && top == 0) || eps <= 0.0 || theta <= 0.0 ||
+        !eps.is_finite() || !theta.is_finite() {
+        fail Problem { message: "invalid $a GGUF geometry" }
+    }
+    let vocab = embed.dims[1]
+    let inner = g.nums.get("$a.feed_forward_length") ?? 0
+    if experts != 0 {
+        let .Some(t) = g.entries.get_view("blk.0.ffn_gate_exps.weight") else {
+            fail Problem { message: "expected separate gate, up and down expert tensors" }
+        }
+        if t.dims.len() != 3 { fail Problem { message: "invalid expert dimensions" } }
+        inner = t.dims[1]
+    }
+    if (a == "olmoe" || a == "qwen3moe" || a == "qwen35moe") && experts == 0 {
+        fail Problem { message: "missing expert routing metadata" }
+    }
+    if inner == 0 || inner > 131072 || g.tokens.len() > vocab {
+        fail Problem { message: "invalid feed-forward or vocabulary size" }
+    }
+    let eos = g.nums.lookup("tokenizer.ggml.eos_token_id")
+    let bos = g.nums.lookup("tokenizer.ggml.bos_token_id")
+    if eos is .Some(id) { if id >= vocab { fail Problem { message: "invalid EOS" } } }
+    if bos is .Some(id) { if id >= vocab { fail Problem { message: "invalid BOS" } } }
+    Config { arch: a.clone(), dim: d, inner, layers, heads, vocab, experts, top,
+        normalize: a != "olmoe", eps, theta, limit: std.num.min(limit, 4096), eos, bos,
+        add_bos: g.flags.get("tokenizer.ggml.add_bos_token") ?? (a == "llama" || a == "gemma3" || a == "mistral3") }
+}
+
+priv fn gg_model(move g: GgFile, files: [std.ReadMap], c: Config, device: u64, gpu_mib: u64) -> Model fails { Problem } {
+    for key in g.entries.keys_view() {
+        let .Some(t) = g.entries.get_view(key) else { continue }
+        if t.file >= files.len() || t.offset > files[t.file].view_of().len() || t.size > files[t.file].view_of().len() - t.offset {
+            fail Problem { message: "GGUF shorter than declared tensor $key" }
+        }
+    }
+    let a = c.arch
+    let width = g.nums.get("$a.attention.key_length") ?? (c.dim / c.heads)
+    let kv_heads = g.nums.get("$a.attention.head_count_kv") ?? c.heads
+    let rotated = g.nums.get("$a.rope.dimension_count") ?? width
+    if width == 0 || width > 1024 || width % 2 != 0 || kv_heads < 1 || c.heads % kv_heads != 0 ||
+       (g.nums.get("$a.attention.value_length") ?? width) != width ||
+       rotated == 0 || rotated > width || rotated % 2 != 0 {
+        fail Problem { message: "unsupported GGUF attention geometry" }
+    }
+    let head = if g.entries.contains("output.weight") { "output.weight" } else { "token_embd.weight" }
+    let _ = gg_tensor(g, head, [c.dim, c.vocab])?
+    let style = g.strings.get("$a.rope.scaling.type") ?? "none"
+    let factor = g.floats.get("$a.rope.scaling.factor") ?? 1.0
+    let window = g.nums.get("$a.attention.sliding_window") ?? 0
+    let local_theta = g.floats.get("$a.rope.freq_base_swa") ?? 10000.0
+    let original = g.nums.get("$a.rope.scaling.original_context_length") ?? 0
+    let temperature = g.floats.get("$a.attention.temperature_scale") ?? 0.0
+    if !factor.is_finite() || factor <= 0.0 || (style != "none" && style != "linear" && style != "yarn") ||
+       (style == "yarn" && (original < 1 || c.theta <= 1.0)) {
+        fail Problem { message: "unsupported RoPE scaling $style" }
+    }
+    let freqs: Vec<f32> = []
+    if g.entries.contains("rope_freqs.weight") {
+        freqs = vector(g, files, "rope_freqs.weight", rotated/2)?
+        for f in freqs {
+            if f <= 0.0 || !f.is_finite() { fail Problem { message: "invalid RoPE frequency" } }
+        }
+    }
+    let plan = Transformer { width, rotated, kv_heads, window, local_theta, factor, original, temperature,
+        style: style.clone(), interleaved: a == "llama" || a == "mistral3", head: head.clone(),
+        kv: Vec.filled(c.layers, History { k: [], v: [] }), freqs: move freqs, file: move g,
+        budget: gpu_mib * 1048576 }
+    Model { device, config: c.clone(), head: [], norm: [], blocks: [], gg: [move plan] }
+}
+
+priv fn vector(g: GgFile, files: [std.ReadMap], name: str, n: u64) -> Vec<f32> fails { Problem } {
+    let t = gg_tensor(g, name, [n])?
+    gg_decode(mapped(files, t.file, t.offset, t.size)?, t.dtype, n)?
+}
+
+// Dequantize bounded chunks per worker, never a full uncompressed model.
+priv fn cpu_rows(raw: [u8], dtype: u64, x: [f32], rows: u64) -> Vec<f32>
+    needs { std.tasks.Tasks } fails { Problem } {
+    let cols = x.len()
+    let stride = gg_bytes(dtype, cols)?
+    if stride * rows != raw.len() { fail Problem { message: "GGUF projection size mismatch" } }
+    let group = std.num.max(1, 65536 / cols)
+    let y = Vec.filled<f32>(rows, 0.0)
+    std.tasks.par_for_chunks_mut(mut y, group) { part, mut dest =>
+        let at = part * group * stride
+        if dtype >= 12 && dtype <= 14 {
+            for j in 0..dest.len() {
+                let start = at + j * stride
+                dest[j] = gg_dot(raw[start..start + stride], dtype, x)
+            }
+        } else {
+            let values = gg_decode(raw[at..at + dest.len() * stride], dtype, dest.len() * cols) ?? []
+            if values.is_empty() {
+                dest[0] = std.f32.from_bits(2143289344)
+            } else {
+                for j in 0..dest.len() { dest[j] = dot(values, j * cols, x) }
+            }
+        }
+    }
+    move y
+}
+
+priv fn gg_project(g: GgFile, files: [std.ReadMap], name: str, x: [f32], rows: u64, count: u64,
+    expert: u64, device: u64, key: u64, budget: u64) -> Vec<f32>
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let dims: Vec<u64> = if count == 0 { [x.len(), rows] } else { [x.len(), rows, count] }
+    let t = gg_tensor(g, name, dims)?
+    let size = gg_bytes(t.dtype, x.len() * rows)?
+    let at = t.offset + expert * size
+    let raw = mapped(files, t.file, at, size)?
+    if device == 0 { return cpu_rows(raw, t.dtype, x, rows)? }
+    let tag = if count == 0 && g.bases[t.file] + at + size <= budget { key } else { 1000000 }
+    if t.dtype >= 12 && t.dtype <= 14 {
+        return gpu_packed(device, tag, t.dtype, raw, x, rows)?
+    }
+    // Smaller uncommon formats share the F32 path with safetensors. Retain
+    // transient upload buffers only for the duration of a matrix stripe.
+    let chunk = std.num.max(1, 8388608 / x.len())
+    let stride = size / rows
+    let out = Vec.with_capacity<f32>(rows)
+    let first: u64 = 0
+    while first < rows {
+        let end = std.num.min(first + chunk, rows)
+        let stripe = gg_decode(raw[first * stride..end * stride], t.dtype, (end - first) * x.len())?
+        let k = if end == rows && first == 0 && t.dtype == 0 { tag } else { 1000000 }
+        out.append_move(gpu_matvec(device, k, stripe, x)?)
+        first = end
+    }
+    move out
+}
+
+priv fn project(g: GgFile, files: [std.ReadMap], name: str, x: [f32], rows: u64, device: u64, key: u64, budget: u64)
+    -> Vec<f32> needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let y = gg_project(g, files, "$name.weight", x, rows, 0, 0, device, key, budget)?
+    if g.entries.contains("$name.bias") {
+        let bias = vector(g, files, "$name.bias", rows)?
+        for i in 0..rows { y[i] += bias[i] }
+    }
+    move y
+}
+
+priv fn head_norm(mut x: Vec<f32>, norm: [f32], eps: f32) {
+    let width = norm.len()
+    for i in 0..(x.len() / width) {
+        let offset = i * width
+        let row = rms(x[offset..offset+width], norm, eps)
+        for j in 0..width { x[offset + j] = row[j] }
+    }
+}
+
+priv fn rotary(mut x: Vec<f32>, width: u64, rotated: u64, pos: u64, theta: f32, adjacent: bool,
+    style: str, factor: f32, original: u64, freqs: [f32]) {
+    let half = rotated / 2
+    for j in 0..half {
+        let inv = std.f32.pow(theta, -j.to_f32() / half.to_f32())
+        let angle = pos.to_f32() * inv
+        let amp: f32 = 1.0
+        if !freqs.is_empty() { angle /= freqs[j] }
+        if style == "linear" { angle /= factor }
+        if style == "yarn" {
+            let base = original.to_f32() / 6.28318530718
+            let fast = std.f32.floor(half.to_f32() * std.f32.ln(base / 32.0) / std.f32.ln(theta))
+            let slow = std.f32.ceil(half.to_f32() * std.f32.ln(base) / std.f32.ln(theta))
+            let mix = std.num.clamp((j.to_f32() - fast) / std.f32.max(0.001, slow - fast), 0.0, 1.0)
+            angle *= 1.0 - mix + mix / factor
+            amp += 0.1 * std.f32.ln(factor)
+        }
+        let (sn, cs) = std.f32.sin_cos(angle)
+        for h in 0..(x.len() / width) {
+            let lo = h * width + (if adjacent { 2*j } else { j })
+            let hi = lo + (if adjacent { 1 } else { half })
+            let a = x[lo]
+            let b = x[hi]
+            x[lo] = amp * (a * cs - b * sn)
+            x[hi] = amp * (b * cs + a * sn)
+        }
+    }
+}
+
+priv fn grouped(q: [f32], k: [f32], v: [f32], mut past: History, heads: u64,
+    kv_heads: u64, width: u64, window: u64, scale: f32) -> Vec<f32> fails { Problem } {
+    let step = width * kv_heads
+    for value in k { past.k.push(value) }
+    for value in v { past.v.push(value) }
+    let length = past.k.len() / step
+    let first = if window > 0 && window < length { length - window } else { 0 }
+    let context = Vec.filled<f32>(q.len(), 0.0)
+    let scores = Vec.with_capacity<f32>(length - first)
+    for h in 0..heads {
+        let a = h * width
+        let col = h / (heads / kv_heads) * width
+        scores.clear()
+        for t in first..length {
+            scores.push(dot(past.k, t * step + col, q[a..a + width]) * scale)
+        }
+        softmax(mut scores)?
+        for t in first..length {
+            let offset = t * step + col
+            let weight = scores[t - first]
+            for j in 0..width { context[a + j] += past.v[offset + j] * weight }
+        }
+    }
+    move context
+}
+
+priv fn feed(g: GgFile, files: [std.ReadMap], p: str, x: [f32], c: Config, device: u64, key: u64, budget: u64)
+    -> Vec<f32> needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let choices: Vec<Route> = [Route { id: 0, prob: 1.0 }]
+    let suffix = ""
+    if c.experts > 0 {
+        let logits = project(g, files, "$p.ffn_gate_inp", x, c.experts, device, key+4, budget)?
+        choices = route(move logits, c.top, c.normalize)?
+        suffix = "_exps"
+    }
+    let result = Vec.filled<f32>(c.dim, 0.0)
+    for choice in choices {
+        let gate = gg_project(g, files, "$p.ffn_gate$suffix.weight", x, c.inner, c.experts, choice.id, device, key+5, budget)?
+        let up = gg_project(g, files, "$p.ffn_up$suffix.weight", x, c.inner, c.experts, choice.id, device, key+6, budget)?
+        for j in 0..c.inner {
+            let f = gate[j]
+            let activated = if c.arch == "gemma3" {
+                0.5 * f * (1.0 + std.f32.tanh(0.79788456 * f * (1.0 + 0.044715 * f * f)))
+            } else { f / (1.0 + std.f32.exp(-f)) }
+            gate[j] = activated * up[j]
+        }
+        let down = gg_project(g, files, "$p.ffn_down$suffix.weight", gate, c.dim, c.experts, choice.id, device, key+7, budget)?
+        for j in 0..c.dim { result[j] += down[j] * choice.prob }
+    }
+    if c.arch == "qwen35moe" { shared_mlp(g, files, p, x, c, device, key, budget, mut result)? }
+    move result
+}
+
+priv fn gg_step(mut state: Transformer, files: [std.ReadMap], c: Config, device: u64,
+    pos: u64, token: u64, predict: bool) -> u64 needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let g = state.file
+    let d = c.dim
+    let t = gg_tensor(g, "token_embd.weight", [d, c.vocab])?
+    let stride = gg_bytes(t.dtype, d)?
+    let at = t.offset + stride * token
+    let x = gg_decode(mapped(files, t.file, at, stride)?, t.dtype, d)?
+    let gemma = c.arch == "gemma3"
+    if gemma {
+        let gain = std.f32.sqrt(d.to_f32())
+        for j in 0..d { x[j] *= gain }
+    }
+    let w = state.width
+    let qd = w * c.heads
+    let kd = w * state.kv_heads
+    let scale = 1.0 / std.f32.sqrt((if gemma && c.layers == 62 { d / c.heads } else { w }).to_f32())
+    let budget = state.budget
+    for i in 0..c.layers {
+        let p = "blk.$i"
+        let key = i * 16
+        let norm = rms(x, vector(g, files, "$p.attn_norm.weight", d)?, c.eps)
+        let hybrid = c.arch == "qwen35" || c.arch == "qwen35moe"
+        let attn: Vec<f32> = []
+        if hybrid && g.entries.contains("$p.ssm_a") {
+            attn = linear_layer(g, files, p, norm, c, mut state.kv[i], device, key, budget, pos)?
+        } else {
+            let gate: Vec<f32> = []
+            let q = project(g, files, "$p.attn_q", norm, if hybrid { 2*qd } else { qd }, device, key, budget)?
+            if hybrid {
+                gate = Vec.with_capacity<f32>(qd)
+                let plain = Vec.with_capacity<f32>(qd)
+                for h in 0..c.heads {
+                    let b = h * w * 2
+                    for j in 0..w {
+                        plain.push(q[b+j])
+                        gate.push(q[b+w+j])
+                    }
+                }
+                q = move plain
+            }
+            let k = project(g, files, "$p.attn_k", norm, kd, device, key+1, budget)?
+            let v = project(g, files, "$p.attn_v", norm, kd, device, key+2, budget)?
+            if g.entries.contains("$p.attn_q_norm.weight") || g.entries.contains("$p.attn_k_norm.weight") {
+                let nq = if c.arch == "olmoe" { qd } else { w }
+                let nk = if c.arch == "olmoe" { kd } else { w }
+                head_norm(mut q, vector(g, files, "$p.attn_q_norm.weight", nq)?, c.eps)
+                head_norm(mut k, vector(g, files, "$p.attn_k_norm.weight", nk)?, c.eps)
+            }
+            let local = gemma && state.window > 0 && (i + 1) % 6 != 0
+            let theta = if local { state.local_theta } else { c.theta }
+            let style = if local { "none" } else { state.style }
+            let window = if gemma && !local { 0 } else { state.window }
+            rotary(mut q, w, state.rotated, pos, theta, state.interleaved, style, state.factor, state.original, state.freqs)
+            rotary(mut k, w, state.rotated, pos, theta, state.interleaved, style, state.factor, state.original, state.freqs)
+            let context = grouped(q, k, v, mut state.kv[i], c.heads, state.kv_heads, w, window, scale)?
+            if hybrid {
+                for j in 0..qd { context[j] /= 1.0 + std.f32.exp(-gate[j]) }
+            }
+            attn = project(g, files, "$p.attn_output", context, d, device, key+3, budget)?
+        }
+        if gemma { attn = rms(attn, vector(g, files, "$p.post_attention_norm.weight", d)?, c.eps) }
+        for j in 0..d { x[j] += attn[j] }
+        let pre = if hybrid { "$p.post_attention_norm.weight" } else { "$p.ffn_norm.weight" }
+        let input = rms(x, vector(g, files, pre, d)?, c.eps)
+        let ff = feed(g, files, p, input, c, device, key, budget)?
+        if gemma { ff = rms(ff, vector(g, files, "$p.post_ffw_norm.weight", d)?, c.eps) }
+        for j in 0..d { x[j] += ff[j] }
+    }
+    if !predict { return 0 }
+    let norm = rms(x, vector(g, files, "output_norm.weight", d)?, c.eps)
+    argmax(gg_project(g, files, state.head, norm, c.vocab, 0, 0, device, c.layers*16, budget)?)?
+}

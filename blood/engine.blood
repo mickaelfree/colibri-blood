@@ -3,7 +3,7 @@ namespace colibri
 // Each block owns a KV history and an independent LRU of quantized experts.
 // Only offsets for nonresident experts are retained. Slots are filled lazily.
 priv struct Source { data: Tensor, scales: Tensor }
-priv struct Slot { id: u64, stamp: u64, data: Vec<u8>, scales: Vec<f32> }
+priv struct Slot { id: u64, stamp: u64, scales: Vec<f32> }
 priv struct Cache {
     sources: Vec<Source>, slots: Vec<Slot>, capacity: u64,
     hits: u64 = 0, misses: u64 = 0
@@ -16,7 +16,8 @@ priv struct Block {
 }
 
 priv struct Model {
-    config: Config, embed: Vec<f32>, norm: Vec<f32>, head: Vec<f32>,
+    gg: Vec<Transformer> = [],
+    device: u64 = 0, config: Config, embed: Option<Tensor> = .None, norm: Vec<f32>, head: Vec<f32>,
     blocks: Vec<Block>, position: u64 = 0
 }
 
@@ -32,33 +33,59 @@ priv fn sources(dir: Directory, c: Config, prefix: str) -> Vec<Source> fails { P
     move list
 }
 
-priv fn load_model(dir: Directory, c: Config, capacity: u64) -> Model
-    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+// Decode directly from the mapped dense shard. Large BF16 matrices share
+// the inference pool so startup does not allocate another tensor-size buffer.
+priv fn resident(dir: Directory, files: [std.ReadMap], name: str, rows: u64, cols: u64)
+    -> Vec<f32> needs { std.tasks.Tasks } fails { Problem } {
+    let t = tensor(dir, name, rows, cols, false)?
+    let raw = mapped(files, t.file, t.offset, t.size)?
+    if raw.len() < 524288 { return unpack(raw, t.dtype) }
+    let size: u64 = if t.dtype == .F32 { 4 } else { 2 }
+    let out = Vec.filled<f32>(t.size / size, 0.0)
+    let chunk: u64 = 131072
+    let dtype = t.dtype
+    std.tasks.par_for_chunks_mut(mut out, chunk) { part, mut dest =>
+        let start = part * chunk * size
+        for j in 0..dest.len() {
+            let at = start + j * size
+            dest[j] = match dtype {
+                .BF16 => std.f32.from_bits(std.bytes.load_u16_le(raw, at).to_u32() << 16),
+                .F16 => std.f16.from_bits(std.bytes.load_u16_le(raw, at)).to_f32(),
+                .F32 => std.f32.from_bits(std.bytes.load_u32_le(raw, at)),
+                .I8 => 0.0
+            }
+        }
+    }
+    move out
+}
+
+priv fn load_model(dir: Directory, files: [std.ReadMap], c: Config, capacity: u64) -> Model
+    needs { std.tasks.Tasks } fails { Problem } {
     let blocks = Vec.with_capacity<Block>(c.layers)
     let d = c.dim
     for i in 0..c.layers {
         let p = "model.layers.$i"
         let cache = Cache { sources: sources(dir, c, p)?, slots: [], capacity }
         blocks.push(Block {
-            input: weights(dir, "$p.input_layernorm.weight", d, 0)?,
-            post: weights(dir, "$p.post_attention_layernorm.weight", d, 0)?,
-            qnorm: weights(dir, "$p.self_attn.q_norm.weight", d, 0)?,
-            knorm: weights(dir, "$p.self_attn.k_norm.weight", d, 0)?,
-            query: weights(dir, "$p.self_attn.q_proj.weight", d, d)?,
-            key: weights(dir, "$p.self_attn.k_proj.weight", d, d)?,
-            value: weights(dir, "$p.self_attn.v_proj.weight", d, d)?,
-            output: weights(dir, "$p.self_attn.o_proj.weight", d, d)?,
-            router: weights(dir, "$p.mlp.gate.weight", c.experts, d)?,
+            input: resident(dir, files, "$p.input_layernorm.weight", d, 0)?,
+            post: resident(dir, files, "$p.post_attention_layernorm.weight", d, 0)?,
+            qnorm: resident(dir, files, "$p.self_attn.q_norm.weight", d, 0)?,
+            knorm: resident(dir, files, "$p.self_attn.k_norm.weight", d, 0)?,
+            query: resident(dir, files, "$p.self_attn.q_proj.weight", d, d)?,
+            key: resident(dir, files, "$p.self_attn.k_proj.weight", d, d)?,
+            value: resident(dir, files, "$p.self_attn.v_proj.weight", d, d)?,
+            output: resident(dir, files, "$p.self_attn.o_proj.weight", d, d)?,
+            router: resident(dir, files, "$p.mlp.gate.weight", c.experts, d)?,
             keys: [], values: [], cache: move cache
         })
     }
     Model { config: c.clone(), blocks: move blocks,
-        embed: weights(dir, "model.embed_tokens.weight", c.vocab, d)?,
-        norm: weights(dir, "model.norm.weight", d, 0)?,
-        head: weights(dir, "lm_head.weight", c.vocab, d)? }
+        embed: .Some(tensor(dir, "model.embed_tokens.weight", c.vocab, d, false)?.to_owned()),
+        norm: resident(dir, files, "model.norm.weight", d, 0)?,
+        head: resident(dir, files, "lm_head.weight", c.vocab, d)? }
 }
 
-priv fn acquire(mut cache: Cache, id: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn acquire(mut cache: Cache, id: u64, files: [std.ReadMap]) -> u64 fails { Problem } {
     let stamp = cache.hits + cache.misses + 1
     let oldest: u64 = 0
     for i in 0..cache.slots.len() {
@@ -70,8 +97,8 @@ priv fn acquire(mut cache: Cache, id: u64) -> u64 needs { std.sys.Fs } fails { s
         if cache.slots[i].stamp < cache.slots[oldest].stamp { oldest = i }
     }
     let source = cache.sources[id]
-    let slot = Slot { id, stamp, data: read_tensor(source.data)?,
-        scales: unpack(read_tensor(source.scales)?, .F32) }
+    let scale = source.scales
+    let slot = Slot { id, stamp, scales: unpack(mapped(files, scale.file, scale.offset, scale.size)?, .F32) }
     cache.misses += 1
     if cache.slots.len() < cache.capacity {
         cache.slots.push(move slot)
@@ -82,26 +109,35 @@ priv fn acquire(mut cache: Cache, id: u64) -> u64 needs { std.sys.Fs } fails { s
 }
 
 // The disk order is gate[inner,dim], up[inner,dim], down[dim,inner].
-priv fn apply_expert(mut out: Vec<f32>, slot: Slot, x: [f32], inner: u64, prob: f32) {
+priv fn apply_expert(mut out: Vec<f32>, data: [u8], scales: [f32], x: [f32], inner: u64, prob: f32)
+    needs { std.tasks.Tasks } {
     let d = x.len()
     let stride = d * inner
-    let hidden = Vec.with_capacity<f32>(inner)
-    for i in 0..inner {
-        let gate = qdot(slot.data, i * d, x) * slot.scales[i]
-        let up = qdot(slot.data, stride + i * d, x) * slot.scales[inner + i]
-        hidden.push(gate / (1.0 + std.f32.exp(-gate)) * up)
+    let hidden = Vec.filled<f32>(inner, 0.0)
+    let chunk = std.num.max(128, (inner + 7) / 8)
+    std.tasks.par_for_chunks_mut(mut hidden, chunk) { part, mut dest =>
+        for j in 0..dest.len() {
+            let i = part * chunk + j
+            let gate = qdot(data, i * d, x) * scales[i]
+            let up = qdot(data, stride + i * d, x) * scales[inner + i]
+            dest[j] = gate / (1.0 + std.f32.exp(-gate)) * up
+        }
     }
-    for i in 0..d {
-        let down = qdot(slot.data, 2 * stride + i * inner, hidden) * slot.scales[2 * inner + i]
-        out[i] += prob * down
+    let down_chunk = std.num.max(256, (d + 7) / 8)
+    std.tasks.par_for_chunks_mut(mut out, down_chunk) { part, mut dest =>
+        for j in 0..dest.len() {
+            let i = part * down_chunk + j
+            let down = qdot(data, 2 * stride + i * inner, hidden) * scales[2 * inner + i]
+            dest[j] += prob * down
+        }
     }
 }
 
-priv fn attention(mut block: Block, x: [f32], pos: u64, c: Config) -> Vec<f32> fails { Problem } {
+priv fn attention(mut block: Block, x: [f32], pos: u64, c: Config, device: u64, key: u64) -> Vec<f32> needs { Gpu, std.tasks.Tasks } fails { Problem } {
     let normalized = rms(x, block.input, c.eps)
-    let q = rms(matvec(block.query, normalized), block.qnorm, c.eps)
-    let k = rms(matvec(block.key, normalized), block.knorm, c.eps)
-    let v = matvec(block.value, normalized)
+    let q = rms(gpu_matvec(device, key + 0, block.query, normalized)?, block.qnorm, c.eps)
+    let k = rms(gpu_matvec(device, key + 1, block.key, normalized)?, block.knorm, c.eps)
+    let v = gpu_matvec(device, key + 2, block.value, normalized)?
     rotate(mut q, pos, c)
     rotate(mut k, pos, c)
     block.keys.append_copy(k)
@@ -123,28 +159,47 @@ priv fn attention(mut block: Block, x: [f32], pos: u64, c: Config) -> Vec<f32> f
             for j in 0..width { context[start + j] += scores[t] * block.values[at + j] }
         }
     }
-    matvec(block.output, context)
+    gpu_matvec(device, key + 3, block.output, context)?
 }
 
-priv fn forward(mut model: Model, token: u64, predict: bool) -> u64
-    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+priv fn forward(mut model: Model, files: [std.ReadMap], token: u64, predict: bool) -> u64
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
     let c = model.config
     if token >= c.vocab { fail Problem { message: "token $token outside vocabulary" } }
     if model.position >= c.limit { fail Problem { message: "context full" } }
-    let x = model.embed.slice(token * c.dim, (token + 1) * c.dim)
+    if !model.gg.is_empty() {
+        let result = gg_step(mut model.gg[0], files, c, model.device, model.position, token, predict)?
+        model.position += 1
+        return result
+    }
+    let .Some(embed) = model.embed else { fail Problem { message: "missing embedding table" } }
+    let stride = embed.size / c.vocab
+    let x = unpack(mapped(files, embed.file, embed.offset + token * stride, stride)?, embed.dtype)
+    let layer_id: u64 = 0
+    let device = model.device
     for block in mut model.blocks {
-        let attn = attention(mut block, x, model.position, c)?
+        let attn = attention(mut block, x, model.position, c, device, layer_id * 16)?
         for i in 0..c.dim { x[i] += attn[i] }
         let input = rms(x, block.post, c.eps)
         let selected = route(matvec(block.router, input), c.top, c.normalize)?
         let out = Vec.filled<f32>(c.dim, 0.0)
         for choice in selected {
-            let index = acquire(mut block.cache, choice.id)?
-            apply_expert(mut out, block.cache.slots[index], input, c.inner, choice.prob)
+            let index = acquire(mut block.cache, choice.id, files)?
+            let t = block.cache.sources[choice.id].data
+            let data = mapped(files, t.file, t.offset, t.size)?
+            let scales = block.cache.slots[index].scales.clone()
+            if device == 0 {
+                apply_expert(mut out, data, scales, input, c.inner, choice.prob)
+            } else {
+                let key = layer_id * c.experts + index
+                let y = gpu_expert(device, key, choice.id, data, scales, input, c.inner)?
+                for i in 0..c.dim { out[i] += choice.prob * y[i] }
+            }
         }
         for i in 0..c.dim { x[i] += out[i] }
+        layer_id += 1
     }
     model.position += 1
     if !predict { return 0 }
-    argmax(matvec(model.head, rms(x, model.norm, c.eps)))?
+    argmax(gpu_matvec(device, c.layers * 16, model.head, rms(x, model.norm, c.eps))?)?
 }

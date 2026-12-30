@@ -1,0 +1,98 @@
+namespace colibri
+
+// Qwen and Llama 3 use cl100k-style pre-tokenization. Tekken separates
+// uppercase and lowercase runs. See c/tok.h for the ordered alternatives.
+@derive(Copy)
+priv struct GgChar { start: u64, cp: u32, kind: u8, upper: bool, lower: bool }
+
+priv fn gg_nl(cp: u32) -> bool { cp == 10 || cp == 13 }
+
+priv fn gg_contraction(chars: [GgChar], i: u64) -> u64 {
+    if chars[i].cp != 39 || i + 1 == chars.len() { return i }
+    let a = chars[i + 1].cp | 32
+    if a == 115 || a == 116 || a == 109 || a == 100 { return i + 2 }
+    if i + 2 < chars.len() {
+        let b = chars[i + 2].cp | 32
+        if (b == 101 && (a == 114 || a == 118)) || (a == 108 && b == 108) { return i + 3 }
+    }
+    i
+}
+
+priv fn gg_letters(chars: [GgChar], i: u64, tekken: bool) -> u64 {
+    let c = chars[i]
+    let prefix = c.kind != 1 && c.kind != 2 && !gg_nl(c.cp)
+    if !tekken {
+        let start = if prefix { i + 1 } else { i }
+        let j = start
+        while j < chars.len() && chars[j].kind == 1 { j += 1 }
+        return if j == start { i } else { j }
+    }
+    // Try an optional prefix and a greedy uppercase run followed by
+    // lowercase. Caseless letters and combining marks can be in either.
+    let fallback = i
+    for pass in 0..2 {
+        if pass == 0 && !prefix { continue }
+        let start = if pass == 0 { i + 1 } else { i }
+        let j = start
+        while j < chars.len() && chars[j].upper { j += 1 }
+        if fallback == i && j > start { fallback = j }
+        while j > start && (j == chars.len() || !chars[j].lower) { j -= 1 }
+        if j < chars.len() && chars[j].lower {
+            while j < chars.len() && chars[j].lower { j += 1 }
+            return j
+        }
+    }
+    fallback
+}
+
+priv fn gg_piece_end(chars: [GgChar], i: u64, kind: GgSplit) -> u64 {
+    let n = chars.len()
+    let c = chars[i]
+    if kind != .Tekken {
+        let end = gg_contraction(chars, i)
+        if end > i { return end }
+    }
+    let end = gg_letters(chars, i, kind == .Tekken)
+    if end > i { return end }
+    if c.kind == 2 {
+        let j = i + 1
+        if kind == .Llama3 { while j < n && j < i + 3 && chars[j].kind == 2 { j += 1 } }
+        return j
+    }
+    let j = i
+    if c.cp == 32 && i + 1 < n && chars[i + 1].kind == 3 { j += 1 }
+    if chars[j].kind == 3 {
+        while j < n && chars[j].kind == 3 { j += 1 }
+        while j < n && (gg_nl(chars[j].cp) || (kind == .Tekken && chars[j].cp == 47)) { j += 1 }
+        return j
+    }
+    let newline = i
+    while j < n && chars[j].kind == 0 {
+        if gg_nl(chars[j].cp) { newline = j + 1 }
+        j += 1
+    }
+    if newline > i { return newline }
+    if j < n && j > i + 1 { return j - 1 }
+    std.num.max(i + 1, j)
+}
+
+priv fn gg_modern_bpe(t: Tokenizer, spec: GgEncoding, s: str, mut out: Vec<u64>) fails { Problem } {
+    let chars = Vec.with_capacity<GgChar>(s.len())
+    let at: u64 = 0
+    for cp in s.chars() {
+        let kind = category(t.unicode, cp)
+        let upper = in_ranges(cp, spec.upper)
+        let both = in_ranges(cp, spec.both)
+        chars.push(GgChar { cp, start: at, kind, upper: upper || both, lower: both || (kind == 1 && !upper) })
+        at += std.text.decode_char(s, at).len
+    }
+    let i: u64 = 0
+    while i < chars.len() {
+        let next = gg_piece_end(chars, i, spec.split)
+        let end = if next < chars.len() { chars[next].start } else { s.len() }
+        let start = chars[i].start
+        if end - start > 8192 { fail Problem { message: "single GGUF BPE piece too long" } }
+        bpe(t, s[start..end], mut out)?
+        i = next
+    }
+}

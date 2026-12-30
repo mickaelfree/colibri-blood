@@ -1,14 +1,18 @@
 # Colibri Blood
 
-This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) adds a native **Blood** port of the OLMoE CPU engine. Conversion, tokenization, attention, expert streaming and chat run in Blood. Start with the [Blood guide](blood/README.md).
+This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.2 supports merged OLMoE int8 weights and several GGUF text models. CUDA and Vulkan use optional native kernels. See [supported models and limits](blood/README.md), [benchmarks against C](blood/BENCHMARKS.md) and [the desktop client](blood-desktop/README.md).
+
+Build on Linux with Blood 0.0.26 and Clang. Add the targets you need. The example uses GTK 4, CUDA and Vulkan.
 
 ```sh
-cd blood
-blood build -o colibri-blood
-./colibri-blood chat /path/to/merged-olmoe-int8
+./build-blood.sh cuda vulkan desktop
+./dist-blood/colibri-gui
+./dist-blood/colibri-blood chat /path/to/model.gguf --backend cuda --stats
 ```
 
-The upstream documentation below covers the original Colibri distribution. Its installers fetch the upstream applications.
+![Colibri Blood running a local GGUF model](blood-desktop/conversation.png)
+
+The upstream documentation below covers the original distribution. Its installers fetch upstream applications. The Blood port is still incomplete.
 
 ---
 

@@ -1,0 +1,27 @@
+namespace colibri
+
+// Borrow pages directly from read-only mappings during one inference session.
+// Linear handles outlive all of the matrix views and are closed on every exit.
+priv fn unmap(move maps: Vec<std.ReadMap>) {
+    maps.drain_with { move m => m.close() ?? () }
+}
+
+priv fn map_shards(paths: Vec<str>) -> Vec<std.ReadMap>
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = Vec.new_linear<std.ReadMap>()
+    errdefer unmap(move files)
+    for path in paths {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        files.push_linear(move map)
+    }
+    move files
+}
+
+priv fn mapped(files: [std.ReadMap], index: u64, offset: u64, size: u64) -> [u8] fails { Problem } {
+    if index >= files.len() { fail Problem { message: "no mapping for tensor" } }
+    let bytes = files[index].view_of()
+    if offset > bytes.len() || size > bytes.len() - offset {
+        fail Problem { message: "file shorter than tensor extent" }
+    }
+    bytes[offset..offset+size]
+}

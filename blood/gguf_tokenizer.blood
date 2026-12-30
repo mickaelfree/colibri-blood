@@ -1,0 +1,161 @@
+namespace colibri
+
+@derive(Copy, std.Eq)
+priv enum GgSplit { Gpt2, Qwen, Llama3, Tekken, SentencePiece }
+
+priv struct GgEncoding {
+    split: GgSplit, prefix: bool, upper: Vec<u32>, both: Vec<u32>,
+    ids: Map<str, u64>, scores: Vec<f32>, extras: Vec<Vec<u64>>
+}
+
+priv fn gg_split(g: GgFile) -> GgSplit fails { Problem } {
+    let model = g.strings.get("tokenizer.ggml.model") ?? "gpt2"
+    let pre = g.strings.get("tokenizer.ggml.pre") ?? "default"
+    if model == "llama" { return .SentencePiece }
+    if model != "gpt2" { fail Problem { message: "unsupported GGUF tokenizer $model" } }
+    match pre {
+        "qwen2" | "qwen3" | "qwen35" => .Qwen,
+        "llama-bpe" | "llama3" => .Llama3,
+        "tekken" => .Tekken,
+        "gpt-2" | "gpt2" | "gpt-neox" | "olmo" | "olmoe" => .Gpt2,
+        "default" => if g.arch.starts_with("qwen") { .Qwen } else { .Gpt2 },
+        _ => fail Problem { message: "unsupported GGUF pre-tokenizer $pre" }
+    }
+}
+
+priv fn gg_token_byte(name: str) -> u8 fails { Problem } {
+    if name.len() != 6 || !name.starts_with("<0x") || !name.ends_with(">") {
+        fail Problem { message: "invalid SentencePiece byte token" }
+    }
+    let byte: u8 = 0
+    for i in 3..5 {
+        let c = name.byte(i)
+        byte = byte << 4
+        if c >= '0' && c <= '9' { byte += c - '0' }
+        else if c >= 'A' && c <= 'F' { byte += c - 'A' + 10 }
+        else if c >= 'a' && c <= 'f' { byte += c - 'a' + 10 }
+        else { fail Problem { message: "invalid SentencePiece byte digit" } }
+    }
+    byte
+}
+
+priv fn gg_merges(g: GgFile, ids: Map<str, u64>, vocab: u64) -> Map<u64, Merge> fails { Problem } {
+    let pairs = Map.new<u64, Merge>()
+    for rank in 0..g.merges.len() {
+        let pair = g.merges[rank].split(" ")
+        if pair.len() != 2 || pair[0].is_empty() || pair[1].is_empty() {
+            fail Problem { message: "invalid GGUF BPE merge $rank" }
+        }
+        let left = ids.get(pair[0]) ?? vocab
+        let right = ids.get(pair[1]) ?? vocab
+        let id = ids.get("${pair[0]}${pair[1]}") ?? vocab
+        // Some converted tokenizers retain an unreachable merge for an
+        // added token. Such tokens are matched literally before regular BPE.
+        if id < g.kinds.len() && (g.kinds[id] == 3 || g.kinds[id] == 4) { continue }
+        if left >= vocab || right >= vocab || id >= vocab {
+            fail Problem { message: "GGUF BPE merge $rank outside vocabulary" }
+        }
+        let key = left * vocab + right
+        if !pairs.contains(key) { pairs.insert(key, Merge { rank, id }) }
+    }
+    move pairs
+}
+
+priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.json.Bad } {
+    let split = gg_split(g)?
+    let sp = split == .SentencePiece
+    let n = g.tokens.len()
+    if n == 0 || n > vocab || vocab > 1048576 || (!g.kinds.is_empty() && g.kinds.len() != n) ||
+       (sp && g.scores.len() != n) {
+        fail Problem { message: "inconsistent GGUF vocabulary, token types or scores" }
+    }
+    let inverse = byte_alphabet()
+    let ids = Map.new<str, u64>()
+    let bytes = Vec.filled<u64>(256, vocab)
+    let pieces = Vec.filled<Vec<u8>>(vocab, [])
+    let added: Vec<Added> = []
+    let extras = Vec.filled<Vec<u64>>(256, [])
+    for id in 0..n {
+        let name = g.tokens[id]
+        let kind: u32 = if g.kinds.is_empty() { 1 } else { g.kinds[id] }
+        if kind == 5 { continue }
+        if name.is_empty() || ids.contains(name) || kind > 6 {
+            fail Problem { message: "invalid GGUF vocabulary entry $id" }
+        }
+        if kind == 2 || kind == 3 || kind == 4 {
+            extras[name.byte(0).to_u64()].push(added.len())
+            added.push(Added { id, text: name.clone(), special: kind != 4 })
+            pieces[id] = std.bytes.of_str(name)
+        } else if kind == 6 {
+            let b = gg_token_byte(name)?
+            bytes[b.to_u64()] = id
+            pieces[id] = [b]
+        } else if sp {
+            pieces[id] = std.bytes.of_str(name.replace("▁", " "))
+        } else {
+            let piece = Vec.with_capacity<u8>(name.len())
+            for cp in name.chars() {
+                let .Some(byte) = inverse.lookup(cp) else {
+                    fail Problem { message: "invalid GGUF byte alphabet at token $id" }
+                }
+                piece.push(byte)
+            }
+            if piece.len() == 1 { bytes[piece[0].to_u64()] = id }
+            pieces[id] = move piece
+        }
+        if !sp || kind <= 1 { ids.insert(name.clone(), id) }
+    }
+    let spec = GgEncoding { split, prefix: g.flags.get("tokenizer.ggml.add_space_prefix") ?? sp,
+        upper: [], both: [], ids: Map.new(), scores: [], extras: move extras }
+    if split == .Tekken {
+        spec.upper = std.json.decode(TEKKEN_UPPER)?
+        spec.both = std.json.decode(TEKKEN_BOTH)?
+    }
+    let pairs = Map.new<u64, Merge>()
+    if sp {
+        spec.ids = move ids
+        spec.scores = g.scores.clone()
+    } else { pairs = gg_merges(g, ids, vocab)? }
+    Tokenizer { unicode: unicode_tables(split == .Qwen || g.arch == "olmoe")?,
+        bytes: move bytes, pieces: move pieces, added: move added,
+        pairs: move pairs, gg: .Some(move spec) }
+}
+
+// Keep control and user-defined symbols atomic. The first-byte index
+// avoids scanning thousands of reserved symbols at every character.
+priv fn gg_encode(t: Tokenizer, spec: GgEncoding, text: str) -> Vec<u64> fails { Problem } {
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < text.len() {
+        let n: u64 = 0
+        let id: u64 = 0
+        for index in spec.extras[text.byte(at).to_u64()] {
+            let extra = t.added[index]
+            if extra.text.len() > n && text[at..].starts_with(extra.text) {
+                id = extra.id
+                n = extra.text.len()
+            }
+        }
+        if n == 0 {
+            at += std.text.decode_char(text, at).len
+        } else {
+            gg_ordinary(t, spec, text[start..at], mut out)?
+            out.push(id)
+            at += n
+            start = at
+        }
+    }
+    gg_ordinary(t, spec, text[start..], mut out)?
+    move out
+}
+
+priv fn gg_ordinary(t: Tokenizer, spec: GgEncoding, text: str, mut out: Vec<u64>) fails { Problem } {
+    if text.is_empty() { return }
+    let s = if spec.prefix { " $text" } else { text.clone() }
+    match spec.split {
+        .SentencePiece => gg_sentencepiece(t, spec, s.replace(" ", "▁"), mut out)?,
+        .Gpt2 => ordinary(t, s, mut out)?,
+        _ => gg_modern_bpe(t, spec, s, mut out)?
+    }
+}

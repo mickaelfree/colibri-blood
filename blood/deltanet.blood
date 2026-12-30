@@ -1,0 +1,89 @@
+namespace colibri
+
+// One step of the causal convolution and gated delta rule for Qwen3.5.
+// The two per-layer history buffers are a ring and a value-by-key matrix
+// on recurrent layers. Full-attention layers use them as a normal KV cache.
+priv fn linear_layer(g: GgFile, files: [std.ReadMap], p: str, x: [f32], c: Config, mut history: History,
+    device: u64, key: u64, budget: u64, pos: u64) -> Vec<f32>
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let a = c.arch
+    let nk = g.nums.get("$a.ssm.group_count") ?? 0
+    let nv = g.nums.get("$a.ssm.time_step_rank") ?? 0
+    let width = g.nums.get("$a.ssm.state_size") ?? 0
+    let values = g.nums.get("$a.ssm.inner_size") ?? 0
+    let size = g.nums.get("$a.ssm.conv_kernel") ?? 0
+    if nk < 1 || nv < 1 || nv > 512 || nv % nk != 0 || width < 1 || width > 512 ||
+       values == 0 || values % nv != 0 || values / nv > 512 ||
+       size == 0 || size > 64 || values * width > 16777216 {
+        fail Problem { message: "invalid Gated DeltaNet geometry" }
+    }
+    let keys = nk * width
+    let channels = keys * 2 + values
+    let vwidth = values / nv
+    let packed = project(g, files, "$p.attn_qkv", x, channels, device, key, budget)?
+    let z = project(g, files, "$p.attn_gate", x, values, device, key+1, budget)?
+    let alpha = project(g, files, "$p.ssm_alpha", x, nv, device, key+2, budget)?
+    let beta = project(g, files, "$p.ssm_beta", x, nv, device, key+3, budget)?
+    let dt = vector(g, files, "$p.ssm_dt.bias", nv)?
+    let decay = vector(g, files, "$p.ssm_a", nv)?
+    let t = gg_tensor(g, "$p.ssm_conv1d.weight", [size, channels])?
+    let kernel = gg_decode(mapped(files, t.file, t.offset, t.size)?, t.dtype, size * channels)?
+    if history.k.is_empty() {
+        history.k = Vec.filled<f32>(size * channels, 0.0)
+        history.v = Vec.filled<f32>(values * width, 0.0)
+    }
+    let slot = pos % size
+    for j in 0..channels {
+        history.k[slot * channels + j] = packed[j]
+        let sum: f32 = 0.0
+        for t0 in 0..size {
+            let at = (slot + 1 + t0) % size
+            sum += history.k[at * channels + j] * kernel[j * size + t0]
+        }
+        packed[j] = sum / (1.0 + std.f32.exp(-sum))
+    }
+    for h in 0..(2 * nk) {
+        let start = h * width
+        let norm: f32 = 0.000001
+        for j in 0..width { norm += packed[start + j] * packed[start + j] }
+        let gain: f32 = if h < nk { 1.0 / std.f32.sqrt(width.to_f32()) } else { 1.0 }
+        let mult = gain / std.f32.sqrt(norm)
+        for j in 0..width { packed[start + j] *= mult }
+    }
+    let out = Vec.filled<f32>(values, 0.0)
+    for h in 0..nv {
+        // GGUF interleaves repeated value heads by group.
+        let q = h % nk * width
+        let k = keys + q
+        let u = alpha[h] + dt[h]
+        let softplus = std.f32.max(u, 0.0) + std.f32.ln(1.0 + std.f32.exp(-std.f32.abs(u)))
+        let forget = std.f32.exp(decay[h] * softplus)
+        let rate = 1.0 / (1.0 + std.f32.exp(-beta[h]))
+        for j in 0..vwidth {
+            let vi = h * vwidth + j
+            let row = vi * width
+            let past = dot(history.v, row, packed[k..k + width])
+            let delta = rate * (packed[2 * keys + vi] - past * forget)
+            for t0 in 0..width {
+                history.v[row + t0] = history.v[row + t0] * forget + delta * packed[k + t0]
+            }
+            out[vi] = dot(history.v, row, packed[q..q + width])
+        }
+    }
+    head_norm(mut out, vector(g, files, "$p.ssm_norm.weight", vwidth)?, c.eps)
+    for j in 0..values { out[j] *= z[j] / (1.0 + std.f32.exp(-z[j])) }
+    project(g, files, "$p.ssm_out", out, c.dim, device, key+8, budget)?
+}
+
+priv fn shared_mlp(g: GgFile, files: [std.ReadMap], p: str, x: [f32], c: Config, device: u64,
+    key: u64, budget: u64, mut out: Vec<f32>) needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let n = g.nums.get("${c.arch}.expert_shared_feed_forward_length") ?? c.inner
+    if n < 1 || n > 131072 { fail Problem { message: "invalid shared expert geometry" } }
+    let gate = project(g, files, "$p.ffn_gate_shexp", x, n, device, key+9, budget)?
+    let up = project(g, files, "$p.ffn_up_shexp", x, n, device, key+10, budget)?
+    for j in 0..n { gate[j] = gate[j] / (1.0 + std.f32.exp(-gate[j])) * up[j] }
+    let down = project(g, files, "$p.ffn_down_shexp", gate, c.dim, device, key+11, budget)?
+    let coeff = vector(g, files, "$p.ffn_gate_inp_shexp.weight", c.dim)?
+    let weight = 1.0 / (1.0 + std.f32.exp(-dot(coeff, 0, x)))
+    for j in 0..c.dim { out[j] += down[j] * weight }
+}

@@ -1,0 +1,130 @@
+namespace desktop
+
+struct Session {
+    program: str,
+    model: str,
+    engine: str = "",
+    tokens: i32 = 0,
+    pages: Vec<Page> = [],
+    active: u64 = 0,
+    shown: u64 = 0,
+    dialog: u64 = 0,
+    reply: Reply = Reply {},
+    timer: u32 = 0,
+    started: u64 = 0,
+    first: bool = true,
+    disconnected: bool = false,
+    pending: str = "",
+    sent: u64 = 0,
+    report: str = "",
+    output: std.bytes.Bytes,
+    errors: std.bytes.Bytes
+}
+
+fn cli(program: str, model: str, engine: str, tokens: i32) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    std.sys.arg(mut cmd, "chat")
+    std.sys.arg(mut cmd, model)
+    std.sys.arg(mut cmd, "--tokens")
+    std.sys.arg(mut cmd, "$tokens")
+    std.sys.arg(mut cmd, "--backend")
+    std.sys.arg(mut cmd, engine)
+    std.sys.arg(mut cmd, "--stats")
+    move cmd
+}
+
+fn close_child(move child: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    if move child is .Some(proc) { std.sys.IoChild.abort(move proc) }
+}
+
+fn connect_worker(s: Session, mut child: Option<std.sys.IoChild>)
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let proc = match child.take() {
+        .Some(proc) => move proc,
+        .None => std.sys.spawn_io(cli(s.program, s.model, s.engine, s.tokens), std.sys.SpawnOptions {
+            stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true
+        })?
+    }
+    close_child(std.mem.replace(mut child, .Some { value: move proc }))
+}
+
+// Read both pipes without blocking GTK. A reply may contain newlines. The
+// stats line on stderr comes AFTER the final stdout write, so drain stdout last.
+priv fn drain(mut proc: std.sys.IoChild, mut data: std.bytes.Bytes, err: bool) -> bool
+    fails { std.sys.IoError } {
+    loop {
+        let n = try {
+            if err { proc.read_stderr_within(mut data, 0)? }
+            else { proc.read_stdout_within(mut data, 0)? }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                if kind == .TimedOut || kind == .WouldBlock { return false }
+                fail std.sys.IoError { kind, path }
+            }
+        }
+        if n == 0 { return true }
+    }
+}
+
+// A large prompt can exceed the pipe capacity before model loading finishes.
+// Keep the unwritten suffix for the next GTK tick, splitting only on bytes.
+priv fn transmit(mut proc: std.sys.IoChild, line: [u8], mut sent: u64) fails { std.sys.IoError } {
+    if sent == line.len() { return }
+    let n = proc.write_some(line[sent..]) catch {
+        std.sys.IoError { path, kind } => {
+            if kind == .WouldBlock { return }
+            fail std.sys.IoError { path, kind }
+        }
+    }
+    sent += n
+}
+
+fn receive(mut child: Option<std.sys.IoChild>, mut s: Session) -> bool
+    needs { std.sys.Process } fails { std.sys.IoError } {
+    let .Some(proc) = child.take() else { return true }
+    errdefer std.sys.IoChild.abort(move proc)
+    let eof = drain(mut proc, mut s.errors, true)?
+    let end = drain(mut proc, mut s.output, false)?
+    if !end { transmit(mut proc, s.pending, mut s.sent)? }
+    close_child(std.mem.replace(mut child, .Some { value: move proc }))
+    eof && end
+}
+
+fn marker(raw: [u8]) -> str {
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = std.bytes.find_byte(raw, pos, raw.len(), '\n')
+        if end == raw.len() { break }
+        let line = std.text.from_utf8_lossy(raw[pos..end])
+        if line.starts_with("Generated ") || line.starts_with("Context full") { return line.trim() }
+        pos = end + 1
+    }
+    ""
+}
+
+fn performance(report: str) -> str {
+    let metrics: Vec<str> = []
+    for field in report.split(" | ") {
+        if field.starts_with("Generated ") { metrics.push(field.replace("Generated ", "")) }
+        else if field.starts_with("decode ") { metrics.push(field.replace("decode ", "")) }
+        else if field.starts_with("first ") { metrics.push(field.replace("first ", "Premier token en ")) }
+        else if field.starts_with("prompt + decode ") { metrics.push(field.replace("prompt + decode ", "Total ")) }
+    }
+    std.text.join(metrics, "   ·   ")
+}
+
+fn clean_prompt(text: str) -> str { text.replace("\n", " ").replace("\r", " ").trim() }
+
+fn visible_reply(raw: [u8], final: bool) -> str {
+    let data = std.bytes.Bytes.new()
+    for b in raw {
+        if b == 9 || b == 10 || (b >= 32 && b != 127) { data.push_byte(b) }
+    }
+    if !final {
+        let length = std.bytes.utf8_safe_prefix_len(data, data.len())
+        return std.text.from_utf8_lossy(data.view_of()[..length])
+    }
+    let text = std.text.from_utf8_lossy(data)
+    if text.ends_with("\n") { return text[..text.len() - 1].clone() }
+    text
+}

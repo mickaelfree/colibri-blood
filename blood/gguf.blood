@@ -1,0 +1,217 @@
+namespace colibri
+
+// GGUF stores dimensions innermost first. Keep absolute file offsets and
+// byte sizes so a routed expert can be read independently of its siblings.
+priv struct GgTensor {
+    path: str, file: u64 = 0, offset: u64, size: u64, dtype: u64, dims: Vec<u64>
+}
+
+priv struct GgFile {
+    path: str, paths: Vec<str> = [], bases: Vec<u64> = [], version: u64, arch: str, entries: Map<str, GgTensor>,
+    nums: Map<str, u64>, floats: Map<str, f32>, flags: Map<str, bool>,
+    strings: Map<str, str>, tokens: Vec<str>, merges: Vec<str>,
+    kinds: Vec<u32>, scores: Vec<f32>
+}
+
+priv fn gg_empty(path: str, version: u64) -> GgFile {
+    GgFile { path: path.clone(), version, arch: "", entries: Map.new(),
+        nums: Map.new(), floats: Map.new(), flags: Map.new(), strings: Map.new(),
+        tokens: [], merges: [], kinds: [], scores: [] }
+}
+
+priv fn gg_array(mut g: GgFile, buf: [u8], key: str, a: gguf.ArrayInfo) fails { Problem } {
+    let at = a.data_offset
+    if key == "tokenizer.ggml.tokens" || key == "tokenizer.ggml.merges" {
+        if a.elem_type != .String || a.count > 1048576 {
+            fail Problem { message: "invalid GGUF string array $key" }
+        }
+        let items = Vec.with_capacity<str>(a.count)
+        for _ in 0..a.count {
+            let .Some(s) = gguf.read_str_span(buf, at, 65536) else {
+                fail Problem { message: "invalid GGUF string length in $key" }
+            }
+            let .Some(text) = s.span.to_str(buf) else {
+                fail Problem { message: "invalid UTF-8 in $key" }
+            }
+            items.push(move text)
+            at = s.next
+        }
+        if key == "tokenizer.ggml.tokens" { g.tokens = move items }
+        else { g.merges = move items }
+    } else if key == "tokenizer.ggml.token_type" {
+        if (a.elem_type != .Int32 && a.elem_type != .Uint32) || a.count > 1048576 {
+            fail Problem { message: "invalid GGUF token types" }
+        }
+        for i in 0..a.count { g.kinds.push(std.bytes.load_u32_le(buf, at + i * 4)) }
+    } else if key == "tokenizer.ggml.scores" {
+        if a.elem_type != .Float32 || a.count > 1048576 {
+            fail Problem { message: "invalid GGUF token scores" }
+        }
+        for i in 0..a.count {
+            let score = std.f32.from_bits(std.bytes.load_u32_le(buf, at + i * 4))
+            if !score.is_finite() { fail Problem { message: "invalid GGUF token score" } }
+            g.scores.push(score)
+        }
+    }
+}
+
+// gguf.inspect has already checked the complete wire representation,
+// including counts, lengths, boolean values, array bounds and nesting.
+priv fn gg_metadata(mut g: GgFile, buf: [u8], info: gguf.Info) fails { Problem } {
+    let it = gguf.KvIter.new(info)
+    let seen = Set.new<str>()
+    while it.next(buf) is .Some(kv) {
+        let .Some(key) = kv.key.to_str(buf) else { fail Problem { message: "invalid GGUF metadata key" } }
+        if key.is_empty() || key.contains("\0") || !seen.insert(key.clone()) {
+            fail Problem { message: "invalid or duplicate GGUF metadata key" }
+        }
+        if kv.as_u32(buf) is .Some(v) { g.nums.insert(move key, v.to_u64()) }
+        else if kv.as_u64(buf) is .Some(v) { g.nums.insert(move key, v) }
+        else if kv.as_i32(buf) is .Some(v) {
+            if v >= 0 { g.nums.insert(move key, v.to_u64()) }
+        }
+        else if kv.as_u16(buf) is .Some(v) { g.nums.insert(move key, v.to_u64()) }
+        else if kv.as_u8(buf) is .Some(v) { g.nums.insert(move key, v.to_u64()) }
+        else if kv.as_bool(buf) is .Some(v) { g.flags.insert(move key, v) }
+        else if kv.as_f32(buf) is .Some(v) { g.floats.insert(move key, v) }
+        else if kv.as_f64(buf) is .Some(v) { g.floats.insert(move key, v.to_f32()) }
+        else if kv.as_array_info(buf) is .Some(a) { gg_array(mut g, buf, key, a)? }
+        else if kv.value_type == .String {
+            let .Some(v) = kv.to_str(buf) else { fail Problem { message: "invalid UTF-8 in $key" } }
+            if key == "general.architecture" { g.arch = v.clone() }
+            g.strings.insert(move key, move v)
+        }
+    }
+    if (g.arch.is_empty() && (g.nums.get("split.no") ?? 0) == 0) || seen.len() != info.kv_count {
+        fail Problem { message: "incomplete GGUF metadata or missing general.architecture" }
+    }
+}
+
+@derive(Copy)
+priv struct GgRange { start: u64, end: u64 }
+
+priv fn gg_index(path: str, buf: [u8], info: gguf.Info) -> GgFile fails { Problem } {
+    let g = gg_empty(path, info.version.to_u64())
+    gg_metadata(mut g, buf, info)?
+    let ranges: Vec<GgRange> = []
+    let it = gguf.TensorIter.new(info)
+    while it.next(buf) is .Some(t) {
+        let .Some(name) = t.name.to_str(buf) else { fail Problem { message: "invalid GGUF tensor name" } }
+        if name.contains("\0") || g.entries.contains(name) {
+            fail Problem { message: "invalid or duplicate GGUF tensor name" }
+        }
+        let dims: Vec<u64> = []
+        for i in 0..t.n_dims.to_u64() { dims.push(t.dims[i]) }
+        let offset = info.data_offset + t.offset
+        ranges.push(GgRange { start: offset, end: offset + t.byte_len })
+        g.entries.insert(move name, GgTensor { path: path.clone(), offset, size: t.byte_len,
+            dtype: t.elem_type.to_u64(), dims: move dims })
+    }
+    if g.entries.len() != info.tensor_count { fail Problem { message: "incomplete GGUF index" } }
+    // Accept tables in any order, including files with alignment gaps.
+    ranges.sort_by { a, b => a.start.cmp(b.start) }
+    for i in 1..ranges.len() {
+        if ranges[i].start < ranges[i - 1].end {
+            fail Problem { message: "overlapping GGUF tensors" }
+        }
+    }
+    move g
+}
+
+priv fn gg_part(path: str) -> GgFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let stat = std.sys.Fs.stat_fd(fd)?
+    if stat.kind != .File || stat.len < 24 { fail Problem { message: "invalid GGUF file $path" } }
+    let limit = std.num.min(stat.len, 67108864)
+    let n = std.num.min(limit, 262144)
+    loop {
+        let buf = std.sys.Fs.read_exact_at(fd, 0, n)?
+        let info = gguf.inspect(buf, stat.len)
+        if info.status == .Ok {
+            let g = gg_index(path, buf, info)?
+            g.paths.push(path.clone())
+            g.bases.push(stat.len)
+            return move g
+        }
+        if info.status != .NeedMoreBytes || n == limit {
+            fail Problem { message: "invalid GGUF header or index (${info.status}, 64 MiB header limit)" }
+        }
+        n = std.num.min(n * 2, limit)
+    }
+}
+
+priv fn gg_tensor(g: GgFile, name: str, dims: [u64]) -> view GgTensor fails { Problem } {
+    let .Some(t) = g.entries.get_view(name) else { fail Problem { message: "missing GGUF tensor $name" } }
+    if dims != t.dims.view_of() { fail Problem { message: "invalid GGUF shape for $name" } }
+    let _ = gg_bytes(t.dtype, dims[0])?
+    t
+}
+
+priv fn gg_read(t: GgTensor, first: u64, count: u64) -> Vec<f32>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let skip = gg_bytes(t.dtype, first)?
+    let size = gg_bytes(t.dtype, count)?
+    if count == 0 || skip > t.size || size > t.size - skip {
+        fail Problem { message: "GGUF read outside tensor" }
+    }
+    let fd = std.sys.Fs.open(t.path, .ReadNonBlock)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf = std.sys.Fs.read_exact_at(fd, t.offset + skip, size)?
+    gg_decode(buf, t.dtype, count)?
+}
+
+priv fn gg_weights(g: GgFile, name: str, dims: [u64]) -> Vec<f32>
+    needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let t = gg_tensor(g, name, dims)?
+    let count: u64 = 1
+    for d in dims { count *= d }
+    gg_read(t, 0, count)?
+}
+
+
+// Standard GGUF split naming. Resolve siblings only from the selected path,
+// never from a path supplied in untrusted metadata.
+priv fn gg_number(n: u64) -> str {
+    let digits = "$n"
+    let zeros = "00000"
+    "${zeros[..5-digits.len()]}$digits"
+}
+
+priv fn gg_open(path: str) -> GgFile needs { std.sys.Fs } fails { Problem, std.sys.IoError } {
+    let g = gg_part(path)?
+    let parts = g.nums.get("split.count") ?? 1
+    if parts == 0 || parts > 256 || (g.nums.get("split.no") ?? 0) != 0 {
+        fail Problem { message: "open the first GGUF shard (maximum 256 files)" }
+    }
+    let base = g.bases[0]
+    g.bases[0] = 0
+    if parts == 1 { return move g }
+    let ending = "-of-${gg_number(parts)}.gguf"
+    let suffix = "-00001$ending"
+    if !path.ends_with(suffix) { fail Problem { message: "expected a GGUF file ending in $suffix" } }
+    let prefix = path[..path.len()-suffix.len()]
+    for i in 1..parts {
+        let name = "$prefix-${gg_number(i+1)}$ending"
+        let part = gg_part(name)?
+        if (part.nums.get("split.no") ?? 0) != i || (part.nums.get("split.count") ?? 0) != parts ||
+           part.version != g.version || (!part.arch.is_empty() && part.arch != g.arch) ||
+           g.entries.len() + part.entries.len() > 1048576 || base > 1125899906842624 {
+            fail Problem { message: "inconsistent GGUF shard $name" }
+        }
+        g.paths.push(name.clone())
+        g.bases.push(base)
+        base += part.bases[0]
+        for key in part.entries.keys_view() {
+            if g.entries.contains(key) { fail Problem { message: "duplicate GGUF tensor $key" } }
+            let .Some(t) = part.entries.get_view(key) else { continue }
+            let entry = t.to_owned()
+            entry.file = i
+            g.entries.insert(key.clone(), move entry)
+        }
+    }
+    if (g.nums.get("split.tensors.count") ?? g.entries.len()) != g.entries.len() {
+        fail Problem { message: "incomplete GGUF tensor set" }
+    }
+    move g
+}

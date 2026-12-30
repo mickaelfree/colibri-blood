@@ -1,8 +1,18 @@
 # Colibri Blood
 
-Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur OLMoE sur CPU écrit en **Blood**. La conversion, la tokenisation, l’attention, la lecture des experts sur disque et le chat sont portés en Blood. Consulte le [guide du portage](blood/README.md) pour compiler et lancer le moteur.
+Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.2 lit OLMoE int8 et plusieurs familles de modèles texte GGUF. Les calculs CUDA et Vulkan utilisent des modules natifs facultatifs. Consulte les [modèles pris en charge](blood/README.md), les [mesures comparatives avec le C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
 
-La suite de cette page décrit la distribution d’origine. Ses installateurs récupèrent les applications de Colibri.
+Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet exemple inclut GTK 4, CUDA et Vulkan.
+
+```sh
+./build-blood.sh cuda vulkan desktop
+./dist-blood/colibri-gui
+./dist-blood/colibri-blood chat /chemin/modele.gguf --backend cuda --stats
+```
+
+![Colibri Blood avec un modèle GGUF local](blood-desktop/conversation.png)
+
+La suite de cette page décrit la distribution d’origine. Ses installateurs récupèrent les applications de Colibri. Le portage Blood reste partiel.
 
 ---
 

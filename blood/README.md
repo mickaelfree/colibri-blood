@@ -1,25 +1,48 @@
-# Colibri Blood
+# Colibri Blood 0.2
 
-Un moteur OLMoE pour CPU écrit en [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26), porté depuis [Colibri 2.5.0](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca). Le binaire convertit un modèle Hugging Face, traite le texte et génère les réponses en local. Il fonctionne sans Python, sans appel au moteur C et sans connexion réseau une fois les fichiers présents.
+Le moteur s’exécute en local. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) gère les formats de fichiers, la tokenisation, l’attention, le routage, la récurrence, les caches, la génération, le serveur local et le dialogue avec GTK 4. Le binaire fonctionne hors ligne avec des poids locaux. Le CPU utilise les primitives SIMD et un groupe de tâches Blood. Aucun appel au moteur Colibri C, à llama.cpp ou à Python pendant l’inférence.
 
-Le portage concerne **OLMoE en int8 sur CPU**. Les autres architectures, les fichiers GGUF, les accélérateurs GPU, le serveur HTTP et l’application de bureau restent dans le projet d’origine. Les commandes de ce guide utilisent uniquement le nouveau moteur.
+Le chargement dynamique Linux passe par [loader.c](gpu/loader.c). Les projections sur carte graphique utilisent les kernels [CUDA C++](gpu/cuda.cu) ou [GLSL](gpu/kernel.comp) avec une liaison [Vulkan en C](gpu/vulkan.c). GTK 4 est lié directement par FFI. Les sources du projet initial restent disponibles dans le fork.
 
-## Compiler
+[Interface graphique](../blood-desktop/README.md) · [Mesures CPU, CUDA et Vulkan](BENCHMARKS.md) · [Colibri de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
 
-Installe le compilateur Blood 0.0.26 avec sa bibliothèque standard et Clang. La version testée sur Linux x86-64 utilise Clang 22.1.8. Si plusieurs versions sont installées, la variable `BLOOD_CC` permet de sélectionner le compilateur. Blood signale un problème de vectorisation avec Clang 23.1.5.
+## Démarrer sous Linux
 
-Depuis la racine du fork sur la branche `blood`, exécute ces commandes.
+Installe Blood 0.0.26 et Clang. La version testée sur Linux x86-64 utilise Clang 22.1.8. `BLOOD_CC` permet de choisir le compilateur. Le premier chargement récupère la dépendance GGUF épinglée dans [package.lock](package.lock).
+
+Depuis la racine du fork sur la branche `blood`, la première commande compile le moteur CPU. Les arguments de la deuxième ajoutent des composants facultatifs.
 
 ```sh
-cd blood
-blood check
-blood lint
-blood test --release --engine native
-blood build -o colibri-blood
-./colibri-blood --help
+./build-blood.sh
+./build-blood.sh cuda vulkan desktop
+./dist-blood/colibri-gui
+./dist-blood/colibri-gui /chemin/modele.gguf cuda
+cd dist-blood
+./colibri-blood info /chemin/modele.gguf
+./colibri-blood chat /chemin/modele.gguf --backend cuda --tokens 128 --stats
 ```
 
-## Préparer le modèle
+- CUDA nécessite `nvcc`. La cible par défaut est `sm_75`. Pour une autre carte, règle `CUDA_ARCH` lors de la compilation.
+- Vulkan nécessite les en-têtes et le chargeur Vulkan, `glslc` et un pilote de calcul. Le shader est intégré à la bibliothèque.
+- Le bureau nécessite les bibliothèques de développement GTK 4 et GLib. Utilise `./build-blood.sh desktop` pour le bureau avec CPU seul.
+- Conserve les fichiers `libcolibri_cuda.so` et `libcolibri_vulkan.so` à côté du moteur si tu utilises ces périphériques. Un périphérique demandé indisponible produit une erreur. La valeur par défaut est `cpu`.
+
+## Modèles et formats
+
+| Conteneur et architecture | Vérification effectuée |
+| --- | --- |
+| Répertoire OLMoE int8 au format fusionné de Colibri | OLMoE-1B-7B-0125-Instruct complet sur CPU, CUDA et Vulkan |
+| GGUF `qwen3`, `qwen35` | Qwen3 0,6B et Qwen3.5 0,8B Q4_K_M sur les trois moteurs, y compris les couches Gated DeltaNet de Qwen3.5 |
+| GGUF `gemma3`, `mistral3`, `qwen2` | Gemma 3 4B IT, Ministral 3B Instruct 2512 et Qwen2.5 7B Instruct 1M Q4_K_M en CUDA et Vulkan |
+| GGUF `llama`, `olmoe`, `qwen3moe`, `qwen35moe` | Modèles synthétiques répartis sur deux fichiers avec un calcul de référence NumPy. Le test Qwen3.5 MoE couvre l’attention complète et l’expert partagé. La variante Llama couvre le routage de type Mixtral. |
+
+Le lecteur accepte les GGUF v2/v3 little-endian avec un en-tête de 64 Mio maximum par fichier. Pour des poids fractionnés, ouvre le premier fichier `nom-00001-of-0000N.gguf` et garde les autres parties dans le même dossier. Le lecteur accepte jusqu’à 256 fichiers. Les formats de tenseurs reconnus par le calcul sont F32, F16, BF16, Q4_0, Q4_1, Q5_0, Q5_1, Q8_0, Q8_1, Q2_K à Q6_K et Q8_K. Les projections Q4_K, Q5_K et Q6_K sont calculées directement sur les blocs compressés. Les autres sont décompressées par tranches.
+
+`info` inspecte l’index. L’inférence vérifie aussi la géométrie des tenseurs et le tokenizer. Un nom de famille compatible ne garantit pas la prise en charge de chaque variante ou quantification. Les gabarits de chat sont écrits par famille, sans exécution du Jinja du modèle. Pour contrôler exactement l’entrée, utilise `ids` ou `generate`.
+
+Ce portage traite le texte, une séquence à la fois, avec un contexte maximal de 4 096 tokens et un décodage glouton. Les autres moteurs du dépôt, dont DeepSeek, GLM et les modèles multimodaux, la génération spéculative, le multi-GPU et la gestion du catalogue de téléchargements de l’application d’origine restent à porter.
+
+## Convertir OLMoE depuis Hugging Face
 
 Si tu as déjà le répertoire OLMoE int8 produit par Colibri, utilise-le directement. Pour partir des poids originaux, récupère [OLMoE-1B-7B-0125-Instruct](https://huggingface.co/allenai/OLMoE-1B-7B-0125-Instruct/tree/b89a7c4bc24fb9e55ce2543c9458ce0ca5c4650e) avec les trois fichiers Safetensors et les fichiers JSON. Prévois environ 22 Go pendant la conversion. La commande suivante utilise le client Hugging Face pour le téléchargement initial.
 
@@ -50,20 +73,50 @@ Pour une complétion brute, utilise `generate`. Pour examiner les identifiants a
 ./colibri-blood ids ./olmoe-int8 '[510,5347,273,6181,310]' --tokens 12
 ```
 
-Le décodage choisit le token le plus probable. Les commandes texte s’arrêtent sur les tokens spéciaux. `ids` et `verify` produisent un nombre fixe de tokens pour permettre les comparaisons. La fenêtre compte au maximum 4 096 tokens, historique, prompt et génération demandée compris. Le moteur traite une séquence à la fois sur un seul thread.
+Le décodage choisit le token le plus probable. Les commandes texte s’arrêtent sur les tokens spéciaux. `ids` et `verify` produisent un nombre fixe de tokens pour permettre les comparaisons. La fenêtre compte au maximum 4 096 tokens, historique, prompt et génération demandée compris. `encode` renvoie les identifiants sans préfixe automatique. Pour `generate`, le moteur ajoute le BOS si le modèle GGUF le demande.
 
-## Mémoire et calcul
+## API locale
 
-Le moteur conserve les matrices denses en F32, le cache des clés et valeurs de l’attention et un nombre limité d’experts par couche. Les autres experts restent sur disque. Un défaut de cache entraîne une lecture ciblée des poids et de leurs échelles. Une fois le cache rempli, le moteur remplace l’expert utilisé le moins récemment. Un SSD est conseillé.
+```sh
+./colibri-blood serve /chemin/modele.gguf --port 8080 --backend cuda --stats
+```
 
-Sur le modèle 0125, 8 experts sur 64 participent à chaque couche. Avec `--cache 4`, le cache des experts occupe au plus environ 385 Mio, en plus des poids denses, de l’historique, des allocations temporaires et du cache disque du système. `--stats` écrit la durée du traitement et les compteurs cumulés sur la sortie d’erreur. Le chargement initial est exclu de la durée affichée.
+Dans un autre terminal, envoie une requête JSON.
 
-| Fichier | Fonction |
-| --- | --- |
-| [model.blood](model.blood) et [convert.blood](convert.blood) | Validation, index des fichiers et conversion int8 |
-| [engine.blood](engine.blood) et [math.blood](math.blood) | Attention causale, RMSNorm, RoPE, routage top-k, SwiGLU, produits scalaires SIMD et gestion des caches |
-| [tokenizer.blood](tokenizer.blood) et [unicode.blood](unicode.blood) | BPE par octets, tokens ajoutés et normalisation NFC |
-| [main.blood](main.blood) et [chat.blood](chat.blood) | Commandes, génération et conversation |
+```sh
+curl -s http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"colibri-blood","messages":[{"role":"user","content":"Bonjour !"}],"max_tokens":32,"temperature":0}'
+```
+
+Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `POST /v1/completions` et `POST /v1/chat/completions`. Il conserve les poids et réinitialise le contexte à chaque requête. Le client renvoie l’historique des messages texte. Un premier message système éventuel est intégré au début du premier message utilisateur. Le serveur fournit un sous-ensemble de l’API OpenAI, sans authentification ni TLS, réservé à la boucle locale. Il répond en une fois, avec `stream=false`, `n=1` et `temperature=0`. La taille maximale du corps JSON est de 128 Kio. Les requêtes avec `Origin` ou un corps découpé en blocs sont refusées.
+
+## Mémoire et débit
+
+Pour OLMoE int8, les poids des experts et les lignes d’embedding sont lus via des fichiers mappés. Le système gère les pages en RAM. `--cache 4` réserve jusqu’à quatre emplacements par couche pour les échelles et les experts sur GPU, soit environ 385 Mio de poids d’experts sur la carte pour le modèle 0125. Les projections denses et le cache KV sont comptés séparément. Le compteur de cache mesure les emplacements du moteur, sans mesurer les lectures physiques sur disque.
+
+Pour les GGUF, `--gpu-mib 2560` fixe le seuil de position dans les fichiers en dessous duquel les matrices denses admissibles restent en VRAM. Les autres poids transitent par tranches. Ce seuil exclut les tampons, le contexte du pilote et les allocations temporaires. Réduis-le si la mémoire vidéo est limitée. Les experts GGUF sont lus à la demande.
+
+`--stats` mesure le temps du prompt jusqu’au premier token puis le débit des tokens suivants. Le démarrage et le chargement initial sont exclus, les transferts déclenchés au premier passage sont inclus. La [comparaison avec Colibri C](BENCHMARKS.md) donne aussi la durée du processus entier.
+
+## Développement
+
+Depuis le dossier `blood/` du dépôt, compile le moteur et lance les tests unitaires.
+
+```sh
+blood load .
+blood check
+blood lint
+blood test --release --engine native
+blood build -o colibri-blood
+python3 tools/gguf_parity.py ./colibri-blood
+make -C gpu
+GPU_SMOKE_LARGE=1 tools/gpu-smoke.sh
+python3 tools/gguf_parity.py ./colibri-blood --devices cpu cuda vulkan
+python3 tools/server_smoke.py ./colibri-blood /chemin/modele.gguf
+```
+
+Le test GGUF utilise NumPy. Le test GPU vérifie aussi la réutilisation des emplacements et une projection dont les poids dépassent 128 Mio. Les tests GPU nécessitent les pilotes, bibliothèques et outils correspondants.
 
 ## Vérifier la parité
 
