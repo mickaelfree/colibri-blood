@@ -2,7 +2,7 @@
 
 Sur les trois GGUF Q4_K_M testés, **les 18 générations de 128 tokens reproduisent exactement celles de llama.cpp**. Les deux modes Blood donnent ce résultat, avec et sans anticipation. L’audit séparé confirme aussi l’égalité bit à bit des 424 083 456 scores de sortie en FP32 par mode.
 
-En mode par défaut, le débit médian de décodage progresse de **+4,7 % à +46,0 %** par rapport à Blood 0.5 selon le cas. La médiane des 18 gains atteint +17,9 %. Face à llama.cpp, les gains vont de +20,7 % à +288,5 %. Ces chiffres concernent le décodage à chaud sur une seule machine.
+En mode par défaut, le débit médian de décodage progresse de **+5,5 % à +33,9 %** par rapport à Blood 0.5 selon le cas. La médiane des 18 gains atteint +17,6 %. Face à llama.cpp, les gains vont de +18,7 % à +264,1 % avec une médiane de +76,4 %. Les entrées répétitives favorisent l’anticipation. Ces chiffres concernent le décodage à chaud sur une seule machine.
 
 ## Les quatre écarts corrigés
 
@@ -23,7 +23,7 @@ Les [kernels Blood](../blood-gpu/README.md) et les plans [CUDA](tensor_schedule.
 
 Les colonnes indiquent les médianes de 10 mesures par moteur et par cas. Les pourcentages utilisent les valeurs avant arrondi.
 
-- **Dialogue** reprend la demande « Explique simplement pourquoi le ciel est bleu et donne un exemple. » au format de conversation du modèle.
+- **Dialogue** reprend la demande « Explique simplement pourquoi le ciel est bleu et donne un exemple. » dans un gabarit ChatML fixe, avec un tour utilisateur et le début du tour assistant. Ce cas conserve les identifiants de la version 0.5, sans ajout du message système par défaut ni de la balise de raisonnement de Qwen3.5.
 - **Lune** complète « In 1969, the first astronaut to walk on the Moon was ». Le nom historique de ce prompt court dans les CSV est `long`.
 - **Suite** complète « 1, 2, 3, 4, 5, 6, ». Les 128 tokens produits ne comportent que 12 identifiants distincts sur les trois modèles.
 
@@ -35,49 +35,49 @@ Blood peut vérifier jusqu’à quatre positions ensemble quand une suite se ré
 
 | Modèle | Pilote | Entrée | llama.cpp | Blood 0.5 | Blood 0.6 | Gain sur 0.5 | Gain sur llama.cpp |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2.5 1,5B | CUDA | Dialogue | 241,5 | 250,6 | **291,5** | +16,3 % | +20,7 % |
-| Qwen3 0,6B | CUDA | Dialogue | 358,6 | 393,7 | **442,8** | +12,5 % | +23,5 % |
-| Qwen3.5 0,8B | CUDA | Dialogue | 335,2 | 414,2 | **466,9** | +12,7 % | +39,3 % |
-| Qwen2.5 1,5B | Vulkan | Dialogue | 218,2 | 237,8 | **290,4** | +22,1 % | +33,1 % |
-| Qwen3 0,6B | Vulkan | Dialogue | 298,0 | 401,8 | **505,2** | +25,7 % | +69,6 % |
-| Qwen3.5 0,8B | Vulkan | Dialogue | 267,3 | 412,6 | **432,2** | +4,7 % | +61,7 % |
-| Qwen2.5 1,5B | CUDA | Lune | 241,2 | 355,0 | **439,5** | +23,8 % | +82,2 % |
-| Qwen3 0,6B | CUDA | Lune | 357,1 | 435,0 | **535,5** | +23,1 % | +50,0 % |
-| Qwen3.5 0,8B | CUDA | Lune | 311,4 | 928,1 | **1 146,6** | +23,5 % | +268,1 % |
-| Qwen2.5 1,5B | Vulkan | Lune | 211,1 | 323,6 | **371,5** | +14,8 % | +76,0 % |
-| Qwen3 0,6B | Vulkan | Lune | 306,0 | 458,6 | **548,2** | +19,5 % | +79,2 % |
-| Qwen3.5 0,8B | Vulkan | Lune | 272,1 | 820,4 | **875,5** | +6,7 % | +221,7 % |
-| Qwen2.5 1,5B | CUDA | Suite | 243,5 | 578,0 | **767,9** | +32,9 % | +215,4 % |
-| Qwen3 0,6B | CUDA | Suite | 384,8 | 834,8 | **1 218,5** | +46,0 % | +216,6 % |
-| Qwen3.5 0,8B | CUDA | Suite | 302,6 | 929,5 | **1 175,7** | +26,5 % | +288,5 % |
-| Qwen2.5 1,5B | Vulkan | Suite | 215,2 | 497,2 | **550,7** | +10,8 % | +155,9 % |
-| Qwen3 0,6B | Vulkan | Suite | 323,7 | 876,2 | **993,1** | +13,3 % | +206,8 % |
-| Qwen3.5 0,8B | Vulkan | Suite | 270,3 | 818,6 | **866,0** | +5,8 % | +220,4 % |
+| Qwen2.5 1,5B | CUDA | Dialogue | 247,0 | 250,4 | **293,3** | +17,1 % | +18,7 % |
+| Qwen3 0,6B | CUDA | Dialogue | 369,6 | 390,9 | **455,4** | +16,5 % | +23,2 % |
+| Qwen3.5 0,8B | CUDA | Dialogue | 306,0 | 403,8 | **434,6** | +7,6 % | +42,0 % |
+| Qwen2.5 1,5B | Vulkan | Dialogue | 217,2 | 236,2 | **286,4** | +21,3 % | +31,8 % |
+| Qwen3 0,6B | Vulkan | Dialogue | 314,4 | 388,5 | **494,3** | +27,2 % | +57,2 % |
+| Qwen3.5 0,8B | Vulkan | Dialogue | 251,1 | 401,1 | **423,1** | +5,5 % | +68,5 % |
+| Qwen2.5 1,5B | CUDA | Lune | 245,6 | 353,3 | **441,1** | +24,9 % | +79,6 % |
+| Qwen3 0,6B | CUDA | Lune | 351,3 | 456,4 | **538,9** | +18,1 % | +53,4 % |
+| Qwen3.5 0,8B | CUDA | Lune | 310,1 | 884,0 | **1 126,2** | +27,4 % | +263,1 % |
+| Qwen2.5 1,5B | Vulkan | Lune | 214,3 | 327,7 | **366,0** | +11,7 % | +70,8 % |
+| Qwen3 0,6B | Vulkan | Lune | 311,3 | 439,8 | **539,0** | +22,5 % | +73,1 % |
+| Qwen3.5 0,8B | Vulkan | Lune | 247,4 | 790,8 | **839,8** | +6,2 % | +239,5 % |
+| Qwen2.5 1,5B | CUDA | Suite | 235,4 | 574,1 | **768,9** | +33,9 % | +226,7 % |
+| Qwen3 0,6B | CUDA | Suite | 356,0 | 986,4 | **1 229,3** | +24,6 % | +245,3 % |
+| Qwen3.5 0,8B | CUDA | Suite | 308,9 | 933,2 | **1 124,7** | +20,5 % | +264,1 % |
+| Qwen2.5 1,5B | Vulkan | Suite | 216,7 | 501,2 | **569,2** | +13,6 % | +162,7 % |
+| Qwen3 0,6B | Vulkan | Suite | 313,6 | 854,0 | **974,5** | +14,1 % | +210,7 % |
+| Qwen3.5 0,8B | Vulkan | Suite | 247,4 | 795,5 | **839,3** | +5,5 % | +239,2 % |
 
 ### Un token à la fois
 
-Le réglage `--batch 1` désactive l’anticipation au décodage. La préparation du prompt conserve ses produits matriciels par blocs. Le gain minimal mesuré dans cette deuxième série est de +6,4 % sur la version 0.5 et de +12,9 % sur llama.cpp.
+Le réglage `--batch 1` désactive l’anticipation au décodage. La préparation du prompt conserve ses produits matriciels par blocs. Le gain médian des 18 cas est de +15,3 % sur la version 0.5 et de +34,6 % sur llama.cpp. Les gains minimaux atteignent respectivement +5,9 % et +17,5 %.
 
 | Modèle | Pilote | Entrée | llama.cpp | Blood 0.5 | Blood 0.6 | Gain sur 0.5 | Gain sur llama.cpp |
 | --- | --- | --- | ---: | ---: | ---: | ---: | ---: |
-| Qwen2.5 1,5B | CUDA | Dialogue | 244,5 | 235,9 | **279,6** | +18,6 % | +14,4 % |
-| Qwen3 0,6B | CUDA | Dialogue | 382,7 | 417,7 | **493,8** | +18,2 % | +29,0 % |
-| Qwen3.5 0,8B | CUDA | Dialogue | 335,0 | 393,5 | **439,5** | +11,7 % | +31,2 % |
-| Qwen2.5 1,5B | Vulkan | Dialogue | 219,1 | 230,4 | **285,0** | +23,7 % | +30,0 % |
-| Qwen3 0,6B | Vulkan | Dialogue | 327,7 | 405,9 | **512,1** | +26,2 % | +56,3 % |
-| Qwen3.5 0,8B | Vulkan | Dialogue | 263,1 | 394,0 | **421,7** | +7,0 % | +60,3 % |
-| Qwen2.5 1,5B | CUDA | Lune | 241,3 | 241,8 | **281,9** | +16,6 % | +16,8 % |
-| Qwen3 0,6B | CUDA | Lune | 377,5 | 412,8 | **498,9** | +20,9 % | +32,2 % |
-| Qwen3.5 0,8B | CUDA | Lune | 337,6 | 400,0 | **449,9** | +12,5 % | +33,3 % |
-| Qwen2.5 1,5B | Vulkan | Lune | 222,0 | 233,7 | **284,8** | +21,9 % | +28,2 % |
-| Qwen3 0,6B | Vulkan | Lune | 321,1 | 410,2 | **514,6** | +25,4 % | +60,3 % |
-| Qwen3.5 0,8B | Vulkan | Lune | 261,9 | 395,2 | **422,2** | +6,8 % | +61,2 % |
-| Qwen2.5 1,5B | CUDA | Suite | 249,4 | 241,6 | **281,5** | +16,5 % | +12,9 % |
-| Qwen3 0,6B | CUDA | Suite | 376,4 | 433,0 | **475,1** | +9,7 % | +26,2 % |
-| Qwen3.5 0,8B | CUDA | Suite | 335,0 | 401,9 | **441,1** | +9,8 % | +31,7 % |
-| Qwen2.5 1,5B | Vulkan | Suite | 227,0 | 233,1 | **286,9** | +23,1 % | +26,4 % |
-| Qwen3 0,6B | Vulkan | Suite | 321,4 | 412,7 | **516,4** | +25,1 % | +60,7 % |
-| Qwen3.5 0,8B | Vulkan | Suite | 266,9 | 397,0 | **422,5** | +6,4 % | +58,3 % |
+| Qwen2.5 1,5B | CUDA | Dialogue | 229,2 | 234,2 | **270,8** | +15,6 % | +18,2 % |
+| Qwen3 0,6B | CUDA | Dialogue | 384,0 | 416,1 | **494,1** | +18,7 % | +28,7 % |
+| Qwen3.5 0,8B | CUDA | Dialogue | 326,4 | 402,1 | **446,5** | +11,1 % | +36,8 % |
+| Qwen2.5 1,5B | Vulkan | Dialogue | 212,6 | 224,7 | **277,7** | +23,6 % | +30,6 % |
+| Qwen3 0,6B | Vulkan | Dialogue | 321,7 | 407,6 | **517,2** | +26,9 % | +60,7 % |
+| Qwen3.5 0,8B | Vulkan | Dialogue | 243,1 | 392,7 | **425,2** | +8,3 % | +74,9 % |
+| Qwen2.5 1,5B | CUDA | Lune | 230,5 | 235,7 | **271,0** | +15,0 % | +17,5 % |
+| Qwen3 0,6B | CUDA | Lune | 371,4 | 434,1 | **501,0** | +15,4 % | +34,9 % |
+| Qwen3.5 0,8B | CUDA | Lune | 319,6 | 405,0 | **448,4** | +10,7 % | +40,3 % |
+| Qwen2.5 1,5B | Vulkan | Lune | 213,7 | 229,2 | **277,0** | +20,9 % | +29,7 % |
+| Qwen3 0,6B | Vulkan | Lune | 304,1 | 416,1 | **511,5** | +22,9 % | +68,2 % |
+| Qwen3.5 0,8B | Vulkan | Lune | 254,7 | 394,5 | **421,2** | +6,8 % | +65,4 % |
+| Qwen2.5 1,5B | CUDA | Suite | 232,1 | 238,4 | **274,7** | +15,2 % | +18,3 % |
+| Qwen3 0,6B | CUDA | Suite | 385,6 | 433,4 | **498,7** | +15,1 % | +29,3 % |
+| Qwen3.5 0,8B | CUDA | Suite | 333,6 | 405,6 | **448,2** | +10,5 % | +34,3 % |
+| Qwen2.5 1,5B | Vulkan | Suite | 209,9 | 227,6 | **273,8** | +20,3 % | +30,4 % |
+| Qwen3 0,6B | Vulkan | Suite | 323,8 | 415,1 | **515,9** | +24,3 % | +59,3 % |
+| Qwen3.5 0,8B | Vulkan | Suite | 245,5 | 397,1 | **420,4** | +5,9 % | +71,3 % |
 
 Les deux tableaux proviennent de séries distinctes. Les performances de llama.cpp changent aussi entre les deux séries. Pour comparer les moteurs, utilise les valeurs d’une même ligne. Sur une entrée peu répétitive, l’anticipation peut coûter plus cher que les tokens qu’elle économise.
 
@@ -87,14 +87,14 @@ Chaque cellule donne les médianes dans l’ordre **llama.cpp / Blood 0.5 / Bloo
 
 | Modèle | Pilote | Premier token (ms) | Requête entière (ms) |
 | --- | --- | ---: | ---: |
-| Qwen2.5 1,5B | CUDA | 8,9 / 29,4 / 8,1 | 535,7 / 538,5 / 444,4 |
-| Qwen3 0,6B | CUDA | 6,2 / 15,4 / 5,0 | 361,4 / 351,8 / 294,0 |
-| Qwen3.5 0,8B | CUDA | 14,5 / 16,1 / 7,7 | 397,3 / 323,3 / 280,7 |
-| Qwen2.5 1,5B | Vulkan | 13,2 / 34,4 / 17,9 | 599,1 / 568,8 / 455,5 |
-| Qwen3 0,6B | Vulkan | 8,2 / 18,6 / 8,6 | 457,1 / 334,7 / 263,9 |
-| Qwen3.5 0,8B | Vulkan | 23,4 / 18,3 / 13,6 | 498,8 / 330,2 / 310,6 |
+| Qwen2.5 1,5B | CUDA | 8,2 / 29,7 / 8,2 | 523,4 / 539,3 / 442,2 |
+| Qwen3 0,6B | CUDA | 5,9 / 15,6 / 4,2 | 351,8 / 341,5 / 283,6 |
+| Qwen3.5 0,8B | CUDA | 16,5 / 16,3 / 8,1 | 432,9 / 333,8 / 300,9 |
+| Qwen2.5 1,5B | Vulkan | 13,2 / 34,5 / 14,0 | 602,8 / 575,6 / 460,6 |
+| Qwen3 0,6B | Vulkan | 8,0 / 18,9 / 6,6 | 413,0 / 346,5 / 264,6 |
+| Qwen3.5 0,8B | Vulkan | 25,4 / 19,0 / 11,5 | 533,8 / 338,8 / 312,5 |
 
-Sur le dialogue, le premier token peut arriver plus tard que dans llama.cpp. C’est le cas de Qwen3 et de Qwen2.5 sur Vulkan. Le gain de décodage compense ce délai sur les 128 tokens mesurés. Pour des réponses très courtes, la latence du prompt peut peser davantage.
+Sur les 18 entrées, Blood 0.6 calcule le premier token plus vite que Blood 0.5 dans les 18 cas et plus vite que llama.cpp dans 15 cas. Les trois exceptions concernent Qwen2.5. Le délai supplémentaire atteint 0,02 ms pour « Lune » sur CUDA, 0,82 ms pour le dialogue et 0,57 ms pour la suite sur Vulkan. Ces trois entrées courtes ne prédisent pas la vitesse de traitement d’un long prompt. Lors d’essais séparés de 4 064 tokens avec Qwen3 et Qwen2.5, llama.cpp a calculé le premier token plus vite que Blood sur les deux pilotes.
 
 ## Protocole
 
@@ -105,13 +105,19 @@ Sur le dialogue, le premier token peut arriver plus tard que dans llama.cpp. C�
 - `POST /completion` fixe `temperature=0`, `top_k=1`, `cache_prompt=false`, `ignore_eos=true`, `n_predict=128`, `return_tokens=true` et `stream=false`. Le lanceur refuse une réutilisation de cache, une longueur inattendue ou une sortie instable, y compris pendant la chauffe.
 - Le premier token vient du traitement du prompt. Le débit suit le [calcul de llama.cpp](https://github.com/ggml-org/llama.cpp/blob/2bbde6cd123cb9e344cb7fe4f58746c7f28a204d/tools/server/server-common.h#L519-L540), soit `127000 / predicted_ms`. Le contrôle de vitesse exige que la médiane de Blood 0.6 atteigne ou dépasse chacune des deux autres dans chaque cas. Cette condition porte sur le décodage, sans marge de tolérance. Elle ne s’applique ni au chargement à froid ni au délai du premier token.
 
+## Du texte aux tokens
+
+Le [test multilingue](tools/qwen_text.py) envoie du texte brut à chaque serveur. Il compare le résultat de `/tokenize` sur des accents décomposés, du hangul, des signes combinants, des caractères de contrôle et des séquences générées avec une graine fixe. Il compare aussi les 64 tokens produits par `/completion` à partir de neuf textes. Le serveur Blood exécute les deux modes. Ces vérifications sont séparées des 18 cas chronométrés, qui partent tous d’identifiants de tokens.
+
+Le [test de chat](tools/qwen_chat.py) compare séparément les points d’entrée de llama.cpp et de Blood, avec les gabarits propres à chaque modèle. Chacun des deux modes réussit **450 contrôles sur 450**. Pour chacun des six couples modèle et moteur, il vérifie 39 rendus de gabarit et leurs tokens, 12 allers-retours avec des marqueurs spéciaux, 12 réponses de chat avec décompte et motif d’arrêt, et les 12 générations brutes correspondantes.
+
 ## Vérification de tous les logits
 
 Le [contrôle des scores](tools/kernel_scores.py) compile deux programmes Blood distincts hors chronométrage. La [sonde de référence](tools/reference/main.blood.in) charge les bibliothèques authentifiées de la distribution officielle. La [sonde du moteur](tools/kernel-scores.blood.in) lit la ligne des scores avant chaque choix. Les deux génèrent librement à partir du prompt. Le vérificateur compare leurs identifiants au serveur officiel et leurs empreintes SHA-256 calculées sur tous les octets FP32, dans l’ordre des positions puis du vocabulaire. Il conserve les empreintes, les dimensions et les identifiants. Le moteur distribué fonctionne indépendamment de libllama et de GGML.
 
 Un second corpus de [600 générations hors chronométrage](tools/kernel_contexts.py) couvre 93 longueurs d’entrée entre 1 et 4 064 tokens, six textes avec 128 tokens générés et une demande courte avec 16 tokens, pour chaque modèle et chaque pilote. Les longueurs contrôlées emploient des préfixes d’un passage répété, suivis de 32 tokens générés. Elles couvrent notamment les seuils de 256, 512 et 2 048 positions ainsi que la fin du contexte. Les deux modes ont reproduit les 22 560 tokens et les 4 152 483 840 scores par mode. Pour 61 des 300 combinaisons de modèle et d’entrée, les deux pilotes de référence produisent des suites différentes.
 
-Les 45 variantes CUDA ont été compilées et leurs symboles vérifiés pour les 13 cibles de ce compilateur (`sm_75`, `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89`, `sm_90`, `sm_100`, `sm_110`, `sm_103`, `sm_120`, `sm_121`, `sm_107`). Seule la cible `sm_75` a été exécutée. Les 72 modules SPIR-V ont passé `spirv-val`. Les contrôles CUDA de mémoire et d’initialisation et les couches de validation Vulkan ont été utilisés sur des requêtes distinctes du chronométrage.
+Les 47 variantes CUDA ont été compilées et leurs symboles vérifiés pour les 13 cibles de ce compilateur (`sm_75`, `sm_80`, `sm_86`, `sm_87`, `sm_88`, `sm_89`, `sm_90`, `sm_100`, `sm_110`, `sm_103`, `sm_120`, `sm_121`, `sm_107`). Seule la cible `sm_75` a été exécutée. Les 79 modules SPIR-V ont passé `spirv-val`. Les contrôles CUDA de mémoire et d’initialisation et les couches de validation Vulkan ont été utilisés sur des requêtes distinctes du chronométrage.
 
 Ces observations concernent ces fichiers, cette carte, cette version des pilotes et ce décodage glouton à longueur imposée. Elles ne garantissent pas la parité sur d’autres GPU, les autres quantifications, le chemin général, le CPU ou un tirage aléatoire. Le projet couvre une partie des fonctionnalités de [llama.cpp](LLAMA.md#couverture-et-limites).
 
@@ -142,6 +148,10 @@ do
   python3 blood/tools/kernel_replay.py --blood ./dist-blood/llama-blood --batch "$batch" \
     --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --require-full --require-match
 done
+python3 blood/tools/qwen_chat.py --blood ./dist-blood/llama-blood \
+  --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN"
+python3 blood/tools/qwen_text.py --blood ./dist-blood/llama-blood \
+  --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN"
 python3 blood/tools/kernel_contexts.py --blood ./dist-blood/llama-blood \
   --q3 "$Q3" --q35 "$Q35" --q25 "$Q25" --cuda "$LLAMA_CUDA" --vulkan "$LLAMA_VULKAN"
 ```

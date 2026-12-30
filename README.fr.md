@@ -1,6 +1,16 @@
 # Colibri Blood
 
-Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.6 accélère le calcul matriciel des Qwen denses sur CUDA et Vulkan. Les [kernels GPU](blood-gpu/README.md) utilisent un sous-ensemble vérifié de Blood, traduit en CUDA C++ et GLSL par un générateur spécialisé. [Llama Blood](blood/LLAMA.md) partage ce moteur et vérifie une génération complète. Consulte la [comparaison avec llama.cpp](blood/KERNEL-BENCHMARKS.md) pour les tokens, les scores et les débits, les [modèles pris en charge](blood/README.md) et le [guide du bureau](blood-desktop/README.md).
+Ce portage indépendant de [JustVugg/colibri](https://github.com/JustVugg/colibri) comprend un moteur d’inférence local, un client en ligne de commande et une application de discussion GTK 4 écrits en **Blood** pour Linux x86-64. [Llama Blood](blood/LLAMA.md) exécute des modèles GGUF avec ce moteur, sans dépendance à llama.cpp ou à GGML.
+
+**[Télécharger la version Linux](https://github.com/mickaelfree/colibri-blood/releases)** · [Modèles et installation](blood/README.md) · [Kernels GPU](blood-gpu/README.md) · [Interface graphique](blood-desktop/README.md) · [English](README.md)
+
+### Qwen sur CUDA et Vulkan
+
+Sur une RTX 2080 SUPER, Blood 0.6 reproduit **18 générations gloutonnes sur 18** de llama.cpp b13810, contre 14 en version 0.5. Chaque test compare 128 tokens et tous les logits FP32 sur le même moteur GPU. Un second jeu de 600 cas couvre des entrées allant jusqu’à 4 064 tokens. [Consulter les modèles, les débits, les mesures brutes et les commandes de vérification](blood/KERNEL-BENCHMARKS.md).
+
+Le [générateur GPU](blood-gpu/main.blood) traduit un sous-ensemble vérifié de Blood en CUDA C++ et GLSL. La compilation utilise `nvcc` et `glslc` pour produire les programmes chargés par le moteur.
+
+### Compiler depuis les sources
 
 Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet exemple inclut GTK 4, CUDA et Vulkan.
 

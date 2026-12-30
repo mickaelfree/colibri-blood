@@ -1,6 +1,16 @@
 # Colibri Blood
 
-This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) runs a local inference engine and a GTK 4 chat application written in **Blood**. Version 0.6 adds CUDA and Vulkan matrix kernels for dense Qwen models. The [GPU code](blood-gpu/README.md) uses a checked subset of Blood and a specialized generator that emits CUDA C++ and GLSL. [Llama Blood](blood/LLAMA.md) shares the engine and can verify an entire generated sequence. See the [token comparisons, logit checks and timings against llama.cpp](blood/KERNEL-BENCHMARKS.md), [supported models](blood/README.md) and [desktop guide](blood-desktop/README.md).
+A local LLM inference engine, a command-line client and a GTK 4 chat app written in **Blood** for Linux x86-64. This is an independent port of [JustVugg/colibri](https://github.com/JustVugg/colibri). [Llama Blood](blood/LLAMA.md) runs GGUF models on the same engine without linking to llama.cpp or GGML.
+
+**[Download the Linux build](https://github.com/mickaelfree/colibri-blood/releases)** · [Models and setup](blood/README.md) · [GPU kernels](blood-gpu/README.md) · [Desktop app](blood-desktop/README.md) · [Français](README.fr.md)
+
+### Qwen on CUDA and Vulkan
+
+On an RTX 2080 SUPER, Blood 0.6 reproduced **18 of 18** greedy generations from llama.cpp b13810, up from 14 in 0.5. Each test compares 128 tokens and the full FP32 logits against the same backend. A separate set of 600 cases covers contexts up to 4,064 input tokens. [See the models, timings, raw measurements and replay commands](blood/KERNEL-BENCHMARKS.md).
+
+The [GPU generator](blood-gpu/main.blood) translates a checked subset of Blood to CUDA C++ and GLSL. The build uses `nvcc` and `glslc` to produce the programs loaded by the runtime.
+
+### Build from source
 
 Build on Linux with Blood 0.0.26 and Clang. Add the targets you need. The example uses GTK 4, CUDA and Vulkan.
 
