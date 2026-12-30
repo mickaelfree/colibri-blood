@@ -1,0 +1,111 @@
+namespace colibri
+
+// A row is contiguous. Accumulate eight lanes and keep a scalar tail for
+// checkpoints whose dimensions are not multiples of the vector width.
+priv fn dot(w: [f32], at: u64, x: [f32]) -> f32 {
+    let a = std.simd.f32x8.splat(0.0)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        a = std.simd.f32x8.load_slice(w, at + i).fma(std.simd.f32x8.load_slice(x, i), a)
+        i += 8
+    }
+    let sum = a.reduce_add()
+    while i < x.len() {
+        sum += w[at + i] * x[i]
+        i += 1
+    }
+    sum
+}
+
+priv fn matvec(w: [f32], x: [f32]) -> Vec<f32> {
+    let n = w.len() / x.len()
+    let y = Vec.with_capacity<f32>(n)
+    for r in 0..n { y.push(dot(w, r * x.len(), x)) }
+    move y
+}
+
+// Use signed int8 * float32 with a single scale per row. Do not quantize x.
+priv fn qdot(w: [u8], at: u64, x: [f32]) -> f32 {
+    let a = std.simd.f32x8.splat(0.0)
+    let b = a
+    let i: u64 = 0
+    while i + 16 <= x.len() {
+        let q = std.simd.i16x16.widen_i8(std.simd.i8x16.load(w, at + i)).to_array()
+        let lo = std.simd.i16x8.from_array([q[0], q[1], q[2], q[3], q[4], q[5], q[6], q[7]])
+        let hi = std.simd.i16x8.from_array([q[8], q[9], q[10], q[11], q[12], q[13], q[14], q[15]])
+        a = std.simd.i32x8.widen_i16(lo).to_f32().fma(std.simd.f32x8.load_slice(x, i), a)
+        b = std.simd.i32x8.widen_i16(hi).to_f32().fma(std.simd.f32x8.load_slice(x, i + 8), b)
+        i += 16
+    }
+    let sum = (a + b).reduce_add()
+    while i < x.len() {
+        let u = w[at + i].to_f32()
+        sum += (if u >= 128.0 { u - 256.0 } else { u }) * x[i]
+        i += 1
+    }
+    sum
+}
+
+priv fn rms(x: [f32], w: [f32], eps: f32) -> Vec<f32> {
+    let sum: f64 = 0.0
+    for v in x { sum += v.to_f64() * v.to_f64() }
+    let scale: f32 = 1.0 / std.f32.sqrt((sum / x.len().to_f64()).to_f32() + eps)
+    let y = Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() { y.push(x[i] * scale * w[i]) }
+    move y
+}
+
+priv fn argmax(x: [f32]) -> u64 fails { Problem } {
+    let best: u64 = 0
+    for i in 0..x.len() {
+        if !x[i].is_finite() { fail Problem { message: "non-finite model output" } }
+        if x[i] > x[best] { best = i }
+    }
+    best
+}
+
+priv fn softmax(mut x: Vec<f32>) fails { Problem } {
+    let peak = x[argmax(x)?]
+    let sum: f32 = 0.0
+    for i in 0..x.len() {
+        x[i] = std.f32.exp(x[i] - peak)
+        sum += x[i]
+    }
+    for i in 0..x.len() { x[i] /= sum }
+}
+
+@derive(Copy)
+priv struct Route { id: u64, prob: f32 }
+
+priv fn route(move logits: Vec<f32>, top: u64, normalize: bool) -> Vec<Route> fails { Problem } {
+    softmax(mut logits)?
+    let choices = Vec.with_capacity<Route>(top)
+    let total: f32 = 0.0
+    for _ in 0..top {
+        let id = argmax(logits)?
+        let prob = logits[id]
+        choices.push(Route { id, prob })
+        total += prob
+        logits[id] = -1.0
+    }
+    if normalize {
+        for i in 0..top { choices[i].prob /= total }
+    }
+    move choices
+}
+
+priv fn rotate(mut x: Vec<f32>, pos: u64, c: Config) {
+    let width = c.dim / c.heads
+    let half = width / 2
+    for j in 0..half {
+        let angle = pos.to_f32() * std.f32.pow(c.theta, -j.to_f32() / half.to_f32())
+        let (sn, cs) = std.f32.sin_cos(angle)
+        for h in 0..c.heads {
+            let at = h * width + j
+            let a = x[at]
+            let b = x[at + half]
+            x[at] = a * cs - b * sn
+            x[at + half] = b * cs + a * sn
+        }
+    }
+}

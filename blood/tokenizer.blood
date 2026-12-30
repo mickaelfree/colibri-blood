@@ -1,0 +1,181 @@
+namespace colibri
+
+// ByteLevel BPE for the GPT-NeoX tokenizer used by OLMoE. Keep token bytes
+// intact until decoding: two adjacent tokens can share one Unicode scalar.
+@derive(Copy)
+priv struct Merge { rank: u64, id: u64 }
+priv struct Added { text: str, id: u64, special: bool }
+priv struct Tokenizer {
+    unicode: Unicode,
+    bytes: Vec<u64>, pieces: Vec<Vec<u8>>, pairs: Map<u64, Merge>, added: Vec<Added>
+}
+
+priv fn byte_alphabet() -> Map<u32, u8> {
+    let inverse = Map.new<u32, u8>()
+    let extra: u32 = 256
+    for i in 0..256 {
+        let direct = (i >= 33 && i <= 126) || (i >= 161 && i <= 172) || i >= 174
+        if direct {
+            inverse.insert(i.to_u32(), i.to_u8())
+        } else {
+            inverse.insert(extra, i.to_u8())
+            extra += 1
+        }
+    }
+    move inverse
+}
+
+priv fn tokenizer(raw: [u8], vocab: u64) -> Tokenizer fails { Problem, std.json.Bad } {
+    let root = std.json.Cursor.new(raw)
+    let nfc = false
+    if root.opt_field("normalizer")? is .Some(norm) {
+        if norm.field("type")?.as_str()? != "NFC" { fail Problem { message: "unsupported normalizer" } }
+        nfc = true
+    }
+    let model = root.field("model")?
+    let pre = root.field("pre_tokenizer")?
+    if model.field("type")?.as_str()? != "BPE" || pre.field("type")?.as_str()? != "ByteLevel" ||
+       pre.bool_or("add_prefix_space", false)? || !pre.bool_or("use_regex", true)? {
+        fail Problem { message: "expected the OLMoE ByteLevel BPE tokenizer" }
+    }
+    let inverse = byte_alphabet()
+    let ids = Map.new<str, u64>()
+    let bytes = Vec.filled<u64>(256, vocab)
+    let pieces = Vec.filled<Vec<u8>>(vocab, [])
+    let table = model.field("vocab")?
+    loop {
+        let .Some(entry) = table.next_field()? else { break }
+        let name = entry.key_str()?
+        let id = entry.value.as_u64()?
+        if id >= vocab || name.is_empty() || !pieces[id].is_empty() || ids.contains(name) {
+            fail Problem { message: "invalid vocabulary entry $id" }
+        }
+        let piece: Vec<u8> = []
+        for cp in name.chars() {
+            let .Some(byte) = inverse.lookup(cp) else {
+                fail Problem { message: "invalid byte alphabet entry $name" }
+            }
+            piece.push(byte)
+        }
+        if piece.len() == 1 { bytes[piece[0].to_u64()] = id }
+        pieces[id] = move piece
+        ids.insert(move name, id)
+    }
+    let pairs = Map.new<u64, Merge>()
+    let merges = model.field("merges")?
+    loop {
+        let .Some(entry) = merges.next_elem()? else { break }
+        let pair: Vec<str> = if entry.kind()? == .Str {
+            entry.as_str()?.split(" ")
+        } else { entry.decode()? }
+        if pair.len() != 2 { fail Problem { message: "invalid BPE pair" } }
+        let left = ids.get(pair[0]) ?? vocab
+        let right = ids.get(pair[1]) ?? vocab
+        let id = ids.get("${pair[0]}${pair[1]}") ?? vocab
+        if left >= vocab || right >= vocab || id >= vocab {
+            fail Problem { message: "BPE pair outside vocabulary" }
+        }
+        let rank = pairs.len()
+        pairs.insert(left * vocab + right, Merge { rank, id })
+    }
+    let added: Vec<Added> = []
+    let extras = root.field("added_tokens")?
+    loop {
+        let .Some(entry) = extras.next_elem()? else { break }
+        let id = entry.field("id")?.as_u64()?
+        let text = entry.field("content")?.as_str()?
+        if id >= vocab || text.is_empty() { fail Problem { message: "invalid added token" } }
+        pieces[id] = std.bytes.of_str(text)
+        added.push(Added { id, text: move text, special: entry.bool_or("special", false)? })
+    }
+    Tokenizer { unicode: unicode_tables(nfc)?, bytes: move bytes, pieces: move pieces, pairs: move pairs, added: move added }
+}
+
+priv fn bpe(t: Tokenizer, text: str, mut out: Vec<u64>) fails { Problem } {
+    let vocab = t.pieces.len()
+    let ids = Vec.with_capacity<u64>(text.len())
+    for i in 0..text.len() {
+        let id = t.bytes[text.byte(i).to_u64()]
+        if id == vocab { fail Problem { message: "byte missing from tokenizer vocabulary" } }
+        ids.push(id)
+    }
+    // Merge the lowest-rank adjacent pair, breaking ties at the left.
+    while ids.len() > 1 {
+        let best = Merge { rank: std.u64.MAX, id: 0 }
+        let at: u64 = 0
+        for i in 1..ids.len() {
+            if t.pairs.lookup(ids[i - 1] * vocab + ids[i]) is .Some(m) {
+                if m.rank < best.rank {
+                    best = m
+                    at = i
+                }
+            }
+        }
+        if at == 0 { break }
+        ids[at - 1] = best.id
+        let _ = ids.try_remove(at)
+    }
+    out.append_copy(ids)
+}
+
+// GPT-2 pretokenization in c/tok.h. A single leading ASCII space belongs
+// to the following run. Contractions are case sensitive.
+priv fn piece_end(u: Unicode, s: str, start: u64) -> u64 {
+    if s.byte(start) == 39 {
+        let endings: Vec<str> = ["'s", "'t", "'re", "'ve", "'m", "'ll", "'d"]
+        for ending in endings {
+            if s[start..].starts_with(ending) { return start + ending.len() }
+        }
+    }
+    let at = start
+    if s.byte(at) == ' ' && at + 1 < s.len() { at += 1 }
+    let kind = category(u, std.text.decode_char(s, at).c)
+    if kind == 0 { at = start }
+    let last = at
+    while at < s.len() {
+        let ch = std.text.decode_char(s, at)
+        if category(u, ch.c) != kind { break }
+        last = at
+        at += ch.len
+    }
+    if kind == 0 && at < s.len() && last > start { return last }
+    at
+}
+
+priv fn ordinary(t: Tokenizer, s: str, mut out: Vec<u64>) fails { Problem } {
+    let pos: u64 = 0
+    while pos < s.len() {
+        let end = piece_end(t.unicode, s, pos)
+        if end - pos > 8192 { fail Problem { message: "single BPE piece too long" } }
+        bpe(t, s[pos..end], mut out)?
+        pos = end
+    }
+}
+
+priv fn encode(t: Tokenizer, input: str) -> Vec<u64> fails { Problem } {
+    if input.len() > 131072 { fail Problem { message: "prompt too long" } }
+    let s = normalize(t.unicode, input)
+    let out: Vec<u64> = []
+    let start: u64 = 0
+    let at: u64 = 0
+    while at < s.len() {
+        let n: u64 = 0
+        let id: u64 = 0
+        for extra in t.added {
+            if extra.text.len() > n && s[at..].starts_with(extra.text) {
+                id = extra.id
+                n = extra.text.len()
+            }
+        }
+        if n == 0 {
+            at += std.text.decode_char(s, at).len
+        } else {
+            ordinary(t, s[start..at], mut out)?
+            out.push(id)
+            at += n
+            start = at
+        }
+    }
+    ordinary(t, s[start..], mut out)?
+    move out
+}

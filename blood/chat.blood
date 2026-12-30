@@ -1,0 +1,85 @@
+namespace colibri
+
+// allenai/OLMoE-1B-7B-0125-Instruct's BOS and EOS share the same token.
+priv fn instruct(t: Tokenizer, text: str, first: bool) -> Vec<u64> fails { Problem } {
+    if text.trim().is_empty() { fail Problem { message: "empty question" } }
+    let prefix = if first { "|||IP_ADDRESS|||" } else { "\n" }
+    encode(t, "$prefix<|user|>\n$text\n<|assistant|>\n")?
+}
+
+priv fn stop(t: Tokenizer, c: Config, id: u64) -> bool {
+    if c.eos is .Some(eos) { if id == eos { return true } }
+    for item in t.added { if item.special && item.id == id { return true } }
+    false
+}
+
+priv fn respond(mut m: Model, t: Tokenizer, ids: Vec<u64>, settings: Settings, remember: bool)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let start = std.sys.Clock.now()
+    let next = prefill(mut m, ids)?
+    let steps: u64 = 0
+    while steps < settings.tokens && !stop(t, m.config, next) {
+        let piece = t.pieces[next]
+        if piece.is_empty() { fail Problem { message: "no tokenizer entry for $next" } }
+        // Preserve byte-level output in pipes, but keep escape sequences and
+        // other C0 control bytes from acting on an interactive terminal.
+        if std.sys.Stdio.is_tty(1) {
+            let safe: Vec<u8> = []
+            for byte in piece {
+                if byte == 9 || byte == 10 || (byte >= 32 && byte != 127) { safe.push(byte) }
+            }
+            std.sys.Stdio.write_out(safe)?
+        } else { std.sys.Stdio.write_out(piece)? }
+        steps += 1
+        if steps < settings.tokens || remember {
+            next = forward(mut m, next, steps < settings.tokens)?
+        }
+    }
+    if remember && m.position < m.config.limit {
+        if m.config.eos is .Some(eos) { let _ = forward(mut m, eos, false)? }
+    }
+    std.sys.Stdio.write_out("\n")?
+    if settings.stats { report(m, start, steps) }
+}
+
+priv fn reset(mut m: Model) {
+    for block in mut m.blocks {
+        block.keys.clear()
+        block.values.clear()
+    }
+    m.position = 0
+}
+
+priv fn chat(mut m: Model, t: Tokenizer, settings: Settings)
+    needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { Problem, std.sys.IoError } {
+    let tty = std.sys.Stdio.is_tty(0)
+    let line: Vec<u8> = []
+    if tty { std.sys.Stdio.write_out("Colibri Blood · /reset · /quit\n> ")? }
+    loop {
+        let chunk = std.bytes.Bytes.new()
+        let eof = std.sys.Stdio.read_in(mut chunk)? == 0
+        if eof { chunk.push_byte('\n') }
+        for byte in chunk.view_of() {
+            if byte != '\n' {
+                if line.len() >= 131072 { fail Problem { message: "line too long" } }
+                line.push(byte)
+                continue
+            }
+            let text = std.text.from_utf8_lossy(line).trim()
+            line.clear()
+            if text == "/quit" { return }
+            if text == "/reset" {
+                reset(mut m)
+            } else if !text.is_empty() {
+                let ids = instruct(t, text, m.position == 0)?
+                if ids.len() + settings.tokens + m.position > m.config.limit {
+                    std.sys.Stdio.eprintln("Context full. Use /reset or shorten the question.")
+                } else {
+                    respond(mut m, t, ids, settings, true)?
+                }
+            }
+            if tty && !eof { std.sys.Stdio.write_out("> ")? }
+        }
+        if eof { break }
+    }
+}

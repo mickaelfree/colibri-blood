@@ -1,3 +1,11 @@
+# Colibri Blood
+
+Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur OLMoE sur CPU écrit en **Blood**. La conversion, la tokenisation, l’attention, la lecture des experts sur disque et le chat sont portés en Blood. Consulte le [guide du portage](blood/README.md) pour compiler et lancer le moteur.
+
+La suite de cette page décrit la distribution d’origine. Ses installateurs récupèrent les applications de Colibri.
+
+---
+
 <p align="center">
   <img src="assets/colibri-logo.svg" width="560" alt="colibrì : moteur minuscule, modèle immense">
 </p>

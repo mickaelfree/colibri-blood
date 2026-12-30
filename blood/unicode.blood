@@ -1,0 +1,122 @@
+namespace colibri
+
+// Port of c/qwen38_nfc.h for the NFC normalizer in OLMoE's tokenizer.json.
+// Table data is bundled, so the binary never has to locate the source tree.
+priv struct Unicode {
+    nfc: bool, letters: Vec<u32>, numbers: Vec<u32>, spaces: Vec<u32>,
+    decomp: Map<u32, Vec<u32>>, pairs: Map<u64, u32>, classes: Map<u32, u32>
+}
+
+priv fn unicode_tables(nfc: bool) -> Unicode fails { std.json.Bad } {
+    let tables = Unicode {
+        nfc, letters: std.json.decode(LETTERS)?, numbers: std.json.decode(NUMBERS)?,
+        spaces: std.json.decode(WHITESPACE)?, decomp: Map.new(), pairs: Map.new(), classes: Map.new()
+    }
+    if nfc {
+        let d: Vec<u32> = std.json.decode(DECOMPOSE)?
+        let p: Vec<u32> = std.json.decode(COMPOSE)?
+        let c: Vec<u32> = std.json.decode(COMBINING)?
+        let i: u64 = 0
+        while i < d.len() {
+            let end = i + 2 + d[i + 1].to_u64()
+            tables.decomp.insert(d[i], d.slice(i + 2, end))
+            i = end
+        }
+        i = 0
+        while i < p.len() {
+            tables.pairs.insert((p[i].to_u64() << 32) + p[i + 1].to_u64(), p[i + 2])
+            i += 3
+        }
+        i = 0
+        while i < c.len() {
+            tables.classes.insert(c[i], c[i + 1])
+            i += 2
+        }
+    }
+    move tables
+}
+
+priv fn in_ranges(cp: u32, table: [u32]) -> bool {
+    let lo: u64 = 0
+    let hi = table.len() / 2
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if cp < table[2 * mid] { hi = mid }
+        else if cp > table[2 * mid + 1] { lo = mid + 1 }
+        else { return true }
+    }
+    false
+}
+
+priv fn category(u: Unicode, cp: u32) -> u8 {
+    if in_ranges(cp, u.spaces) { return 0 }
+    if in_ranges(cp, u.letters) { return 1 }
+    if in_ranges(cp, u.numbers) { return 2 }
+    3
+}
+
+priv fn composite(u: Unicode, a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xac00 + ((a - 0x1100) * 21 + b - 0x1161) * 28
+    }
+    if a >= 0xac00 && a <= 0xd7a3 && (a - 0xac00) % 28 == 0 && b > 0x11a7 && b < 0x11c3 {
+        return a + b - 0x11a7
+    }
+    u.pairs.get((a.to_u64() << 32) + b.to_u64()) ?? 0
+}
+
+@derive(Copy)
+priv struct Mark { cp: u32, order: u64 }
+
+priv fn normalize(u: Unicode, input: str) -> str {
+    if !u.nfc { return input.clone() }
+    let parts: Vec<u32> = []
+    for scalar in input.chars() {
+        let cp: u32 = scalar
+        if cp >= 0xac00 && cp <= 0xd7a3 {
+            let index = cp - 0xac00
+            parts.push(0x1100 + index / 588)
+            parts.push(0x1161 + (index % 588) / 28)
+            if index % 28 != 0 { parts.push(0x11a7 + index % 28) }
+        } else if u.decomp.get_view(cp) is .Some(seq) {
+            parts.append_copy(seq)
+        } else { parts.push(cp) }
+    }
+    // Sort only combining runs. Position breaks ties to keep equal classes stable.
+    let marks: Vec<Mark> = []
+    let i: u64 = 0
+    while i < parts.len() {
+        let start = i
+        marks.clear()
+        while i < parts.len() {
+            let cls = u.classes.get(parts[i]) ?? 0
+            if cls == 0 { break }
+            marks.push(Mark { cp: parts[i], order: (cls.to_u64() << 32) + i })
+            i += 1
+        }
+        if marks.len() > 1 {
+            marks.sort_by { a, b => a.order.cmp(b.order) }
+            for j in 0..marks.len() { parts[start + j] = marks[j].cp }
+        }
+        if i < parts.len() { i += 1 }
+    }
+    let out: Vec<u32> = []
+    let starter: u64 = 0
+    let last: u32 = 0
+    for cp in parts {
+        let cls = u.classes.get(cp) ?? 0
+        if !out.is_empty() && (last == 0 || last < cls) {
+            let result = composite(u, out[starter], cp)
+            if result != 0 {
+                out[starter] = result
+                continue
+            }
+        }
+        if cls == 0 { starter = out.len() }
+        last = cls
+        out.push(cp)
+    }
+    let text = ""
+    for cp in out { std.text.push_scalar(mut text, cp) }
+    move text
+}

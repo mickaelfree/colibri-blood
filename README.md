@@ -1,3 +1,17 @@
+# Colibri Blood
+
+This fork of [JustVugg/colibri](https://github.com/JustVugg/colibri) adds a native **Blood** port of the OLMoE CPU engine. Conversion, tokenization, attention, expert streaming and chat run in Blood. Start with the [Blood guide](blood/README.md).
+
+```sh
+cd blood
+blood build -o colibri-blood
+./colibri-blood chat /path/to/merged-olmoe-int8
+```
+
+The upstream documentation below covers the original Colibri distribution. Its installers fetch the upstream applications.
+
+---
+
 <p align="center">
   <img src="assets/colibri-logo.svg" width="480" alt="colibrì: tiny engine, immense model">
 </p>

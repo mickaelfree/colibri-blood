@@ -1,0 +1,128 @@
+namespace colibri
+
+// Native equivalent of convert_olmoe_merged.py for unfused HF checkpoints.
+// Dense weights retain their original bytes. An expert takes two tensors,
+// three concatenated i8 projections and their f32 row scales.
+@derive(std.Json)
+priv struct Descriptor { dtype: str, shape: Vec<u64>, data_offsets: Vec<u64> }
+
+priv struct Header { entries: Map<str, Descriptor>, size: u64 = 0 }
+
+priv fn describe(mut h: Header, name: str, dtype: str, move shape: Vec<u64>, size: u64) {
+    h.entries.insert(name.clone(), Descriptor { dtype: dtype.clone(), shape: move shape,
+        data_offsets: [h.size, h.size + size] })
+    h.size += size
+}
+
+priv fn write_header(fd: std.os.Fd, h: Header)
+    needs { std.sys.Fs } fails { std.sys.IoError } {
+    let json = std.json.encode(h.entries)
+    while json.len() % 8 != 0 { json.push(" ") }
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u64_le(json.len())
+    bytes.push_str(json)
+    std.sys.Fs.write_all(fd, bytes)?
+}
+
+priv fn write_dense(dir: Directory, path: str)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let header = Header { entries: Map.new() }
+    for key in dir.entries.keys_view() {
+        if key.contains(".mlp.experts.") || key.starts_with("model.rotary_emb.") { continue }
+        let .Some(t) = dir.entries.get_view(key) else { continue }
+        let dtype = match t.dtype {
+            .F32 => "F32", .F16 => "F16", .BF16 => "BF16",
+            .I8 => fail Problem { message: "expected dense float weights" }
+        }
+        let shape: Vec<u64> = if t.cols == 0 { [t.rows] } else { [t.rows, t.cols] }
+        describe(mut header, key, dtype, move shape, t.size)
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_header(fd, header)?
+    for key in header.entries.keys_view() {
+        let .Some(t) = dir.entries.get_view(key) else { fail Problem { message: "missing $key" } }
+        std.sys.Fs.write_all(fd, read_tensor(t)?)?
+    }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn quantize(x: [f32], cols: u64, mut data: std.bytes.Bytes, mut scales: std.bytes.Bytes)
+    fails { Problem } {
+    for row in 0..(x.len() / cols) {
+        let at = row * cols
+        let peak: f32 = 1.0e-12
+        for i in 0..cols {
+            let v = x[at + i]
+            if !v.is_finite() { fail Problem { message: "non-finite expert weight" } }
+            peak = std.f32.max(peak, v.abs())
+        }
+        let scale = peak / 127.0
+        scales.push_u32_le(scale.to_bits())
+        for i in 0..cols {
+            let q = std.f32.round_ties_even(x[at + i] / scale)
+            data.push_byte((if q < 0.0 { q + 256.0 } else { q }).to_u8())
+        }
+    }
+}
+
+priv fn write_experts(dir: Directory, path: str, c: Config, layer_id: u64)
+    needs { std.sys.Fs } fails { std.sys.IoError, Problem } {
+    let d = c.dim
+    let n = c.inner
+    let prefix = "model.layers.$layer_id.mlp.experts"
+    let header = Header { entries: Map.new() }
+    let size = 3 * n * d
+    let rows = 2 * n + d
+    for id in 0..c.experts {
+        describe(mut header, "$prefix.$id.merged_weight", "I8", [size], size)
+        describe(mut header, "$prefix.$id.qs", "F32", [rows], rows * 4)
+    }
+    let fd = std.sys.Fs.open(path, .CreateNew)?
+    defer std.sys.Fs.close_quiet(move fd)
+    write_header(fd, header)?
+    let data = std.bytes.Bytes.with_capacity(size)
+    let scales = std.bytes.Bytes.with_capacity(rows * 4)
+    for id in 0..c.experts {
+        data.clear()
+        scales.clear()
+        let p = "$prefix.$id"
+        quantize(weights(dir, "$p.gate_proj.weight", n, d)?, d, mut data, mut scales)?
+        quantize(weights(dir, "$p.up_proj.weight", n, d)?, d, mut data, mut scales)?
+        quantize(weights(dir, "$p.down_proj.weight", d, n)?, n, mut data, mut scales)?
+        std.sys.Fs.write_all(fd, data)?
+        std.sys.Fs.write_all(fd, scales)?
+    }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn convert(folder: str, dst: str, c: Config)
+    needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.json.Bad, Problem } {
+    let dir = directory(folder)?
+    validate_dense(dir, c)?
+    // Refuse existing directories. Write config.json last so an interrupted
+    // conversion cannot be mistaken for a usable checkpoint.
+    if std.sys.Fs.exists(dst)? { fail Problem { message: "output already exists: $dst" } }
+    for i in 0..c.layers {
+        for id in 0..c.experts {
+            let p = "model.layers.$i.mlp.experts.$id"
+            let _ = tensor(dir, "$p.gate_proj.weight", c.inner, c.dim, false)?
+            let _ = tensor(dir, "$p.up_proj.weight", c.inner, c.dim, false)?
+            let _ = tensor(dir, "$p.down_proj.weight", c.dim, c.inner, false)?
+        }
+    }
+    std.sys.Fs.create_dir(dst)?
+    write_dense(dir, std.path.join(dst, "dense.safetensors"))?
+    for i in 0..c.layers {
+        write_experts(dir, std.path.join(dst, "experts-$i.safetensors"), c, i)?
+        std.sys.Stdio.eprintln("Converted layer ${i + 1}/${c.layers}")
+    }
+    let files: Vec<str> = ["tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+        "vocab.json", "merges.txt", "generation_config.json", "config.json"]
+    for file in files {
+        let source = std.path.join(folder, file)
+        if std.sys.Fs.exists(source)? {
+            let _ = std.sys.Fs.copy_file(source, std.path.join(dst, file))?
+        }
+    }
+}
