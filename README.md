@@ -1,4 +1,12 @@
-# Colibri Blood
+<h1 align="center">
+  <a href="assets/blood/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/blood/colibri-blood-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/blood/colibri-blood-light.svg">
+      <img src="assets/blood/colibri-blood-light.png" width="520" alt="Colibri Blood">
+    </picture>
+  </a>
+</h1>
 
 A local LLM inference engine, a command-line client and a GTK 4 chat app written in **Blood** for Linux x86-64. This is an independent port of [JustVugg/colibri](https://github.com/JustVugg/colibri). [Llama Blood](blood/LLAMA.md) runs GGUF models on the same engine without linking to llama.cpp or GGML.
 

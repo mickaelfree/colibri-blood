@@ -1,4 +1,12 @@
-# Colibri Blood
+<h1 align="center">
+  <a href="assets/blood/">
+    <picture>
+      <source media="(prefers-color-scheme: dark)" srcset="assets/blood/colibri-blood-dark.svg">
+      <source media="(prefers-color-scheme: light)" srcset="assets/blood/colibri-blood-light.svg">
+      <img src="assets/blood/colibri-blood-light.png" width="520" alt="Colibri Blood">
+    </picture>
+  </a>
+</h1>
 
 Ce portage indépendant de [JustVugg/colibri](https://github.com/JustVugg/colibri) comprend un moteur d’inférence local, un client en ligne de commande et une application de discussion GTK 4 écrits en **Blood** pour Linux x86-64. [Llama Blood](blood/LLAMA.md) exécute des modèles GGUF avec ce moteur, sans dépendance à llama.cpp ou à GGML.
 
