@@ -49,7 +49,16 @@ def check(binary, model, backend, llama=False):
                 first = call("/completion", sample)
                 assert first["tokens_predicted"] <= 8 and first["content"]
                 call("/completion", {"prompt": "1, 2, 3, 4, 5, 6,", "n_predict": 32})
-                assert first == call("/completion", sample)
+                again = call("/completion", sample)
+                assert first["content"] == again["content"]
+                req = dict(sample, prompt=ids, return_tokens=True, ignore_eos=True)
+                result = call("/completion", req)
+                assert len(result["tokens"]) == result["tokens_predicted"] == 8
+                assert result["content"].startswith(first["content"])
+                timing = result["timings"]
+                assert timing["cache_n"] == 0 and timing["prompt_n"] == len(ids)
+                assert timing["predicted_n"] == 8 and timing["predicted_ms"] > 0
+                assert "error" in call("/completion", dict(req, prompt=[99999999]), 400)
             chat = "/v1/chat/completions"
             assert "error" in call(chat, {}, 400)
             assert "error" in call(chat, {"stream": True}, 400)

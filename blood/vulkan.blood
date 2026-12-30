@@ -1,0 +1,407 @@
+namespace colibri
+
+priv struct VkApi {
+    vkCreateInstance: u64 = 0, vkDestroyInstance: u64 = 0, vkEnumeratePhysicalDevices: u64 = 0,
+    vkGetPhysicalDeviceProperties: u64 = 0, vkGetPhysicalDeviceMemoryProperties: u64 = 0, vkGetPhysicalDeviceQueueFamilyProperties: u64 = 0,
+    vkCreateDevice: u64 = 0, vkDestroyDevice: u64 = 0, vkGetDeviceQueue: u64 = 0,
+    vkCreateCommandPool: u64 = 0, vkDestroyCommandPool: u64 = 0, vkAllocateCommandBuffers: u64 = 0,
+    vkCreateDescriptorSetLayout: u64 = 0, vkDestroyDescriptorSetLayout: u64 = 0, vkCreatePipelineLayout: u64 = 0,
+    vkDestroyPipelineLayout: u64 = 0, vkCreateDescriptorPool: u64 = 0, vkDestroyDescriptorPool: u64 = 0,
+    vkAllocateDescriptorSets: u64 = 0, vkCreateShaderModule: u64 = 0, vkDestroyShaderModule: u64 = 0,
+    vkCreateComputePipelines: u64 = 0, vkDestroyPipeline: u64 = 0, vkCreateFence: u64 = 0,
+    vkDestroyFence: u64 = 0, vkCreateBuffer: u64 = 0, vkDestroyBuffer: u64 = 0,
+    vkGetBufferMemoryRequirements: u64 = 0, vkAllocateMemory: u64 = 0, vkFreeMemory: u64 = 0,
+    vkBindBufferMemory: u64 = 0, vkMapMemory: u64 = 0, vkUnmapMemory: u64 = 0,
+    vkUpdateDescriptorSets: u64 = 0, vkBeginCommandBuffer: u64 = 0, vkEndCommandBuffer: u64 = 0,
+    vkCmdCopyBuffer: u64 = 0, vkCmdBindDescriptorSets: u64 = 0, vkCmdBindPipeline: u64 = 0,
+    vkCmdPushConstants: u64 = 0, vkCmdDispatch: u64 = 0, vkCmdPipelineBarrier: u64 = 0,
+    vkQueueSubmit: u64 = 0, vkWaitForFences: u64 = 0, vkResetFences: u64 = 0,
+    vkDeviceWaitIdle: u64 = 0,
+}
+
+priv fn vulkan_api(lib: u64) -> VkApi needs { Gpu } fails { Problem } {
+    VkApi {
+        vkCreateInstance: load_entry(lib,c"vkCreateInstance")?,
+        vkDestroyInstance: load_entry(lib,c"vkDestroyInstance")?,
+        vkEnumeratePhysicalDevices: load_entry(lib,c"vkEnumeratePhysicalDevices")?,
+        vkGetPhysicalDeviceProperties: load_entry(lib,c"vkGetPhysicalDeviceProperties")?,
+        vkGetPhysicalDeviceMemoryProperties: load_entry(lib,c"vkGetPhysicalDeviceMemoryProperties")?,
+        vkGetPhysicalDeviceQueueFamilyProperties: load_entry(lib,c"vkGetPhysicalDeviceQueueFamilyProperties")?,
+        vkCreateDevice: load_entry(lib,c"vkCreateDevice")?,
+        vkDestroyDevice: load_entry(lib,c"vkDestroyDevice")?,
+        vkGetDeviceQueue: load_entry(lib,c"vkGetDeviceQueue")?,
+        vkCreateCommandPool: load_entry(lib,c"vkCreateCommandPool")?,
+        vkDestroyCommandPool: load_entry(lib,c"vkDestroyCommandPool")?,
+        vkAllocateCommandBuffers: load_entry(lib,c"vkAllocateCommandBuffers")?,
+        vkCreateDescriptorSetLayout: load_entry(lib,c"vkCreateDescriptorSetLayout")?,
+        vkDestroyDescriptorSetLayout: load_entry(lib,c"vkDestroyDescriptorSetLayout")?,
+        vkCreatePipelineLayout: load_entry(lib,c"vkCreatePipelineLayout")?,
+        vkDestroyPipelineLayout: load_entry(lib,c"vkDestroyPipelineLayout")?,
+        vkCreateDescriptorPool: load_entry(lib,c"vkCreateDescriptorPool")?,
+        vkDestroyDescriptorPool: load_entry(lib,c"vkDestroyDescriptorPool")?,
+        vkAllocateDescriptorSets: load_entry(lib,c"vkAllocateDescriptorSets")?,
+        vkCreateShaderModule: load_entry(lib,c"vkCreateShaderModule")?,
+        vkDestroyShaderModule: load_entry(lib,c"vkDestroyShaderModule")?,
+        vkCreateComputePipelines: load_entry(lib,c"vkCreateComputePipelines")?,
+        vkDestroyPipeline: load_entry(lib,c"vkDestroyPipeline")?,
+        vkCreateFence: load_entry(lib,c"vkCreateFence")?,
+        vkDestroyFence: load_entry(lib,c"vkDestroyFence")?,
+        vkCreateBuffer: load_entry(lib,c"vkCreateBuffer")?,
+        vkDestroyBuffer: load_entry(lib,c"vkDestroyBuffer")?,
+        vkGetBufferMemoryRequirements: load_entry(lib,c"vkGetBufferMemoryRequirements")?,
+        vkAllocateMemory: load_entry(lib,c"vkAllocateMemory")?,
+        vkFreeMemory: load_entry(lib,c"vkFreeMemory")?,
+        vkBindBufferMemory: load_entry(lib,c"vkBindBufferMemory")?,
+        vkMapMemory: load_entry(lib,c"vkMapMemory")?,
+        vkUnmapMemory: load_entry(lib,c"vkUnmapMemory")?,
+        vkUpdateDescriptorSets: load_entry(lib,c"vkUpdateDescriptorSets")?,
+        vkBeginCommandBuffer: load_entry(lib,c"vkBeginCommandBuffer")?,
+        vkEndCommandBuffer: load_entry(lib,c"vkEndCommandBuffer")?,
+        vkCmdCopyBuffer: load_entry(lib,c"vkCmdCopyBuffer")?,
+        vkCmdBindDescriptorSets: load_entry(lib,c"vkCmdBindDescriptorSets")?,
+        vkCmdBindPipeline: load_entry(lib,c"vkCmdBindPipeline")?,
+        vkCmdPushConstants: load_entry(lib,c"vkCmdPushConstants")?,
+        vkCmdDispatch: load_entry(lib,c"vkCmdDispatch")?,
+        vkCmdPipelineBarrier: load_entry(lib,c"vkCmdPipelineBarrier")?,
+        vkQueueSubmit: load_entry(lib,c"vkQueueSubmit")?,
+        vkWaitForFences: load_entry(lib,c"vkWaitForFences")?,
+        vkResetFences: load_entry(lib,c"vkResetFences")?,
+        vkDeviceWaitIdle: load_entry(lib,c"vkDeviceWaitIdle")?,
+    }
+}
+
+priv const VK_COMPUTE: u32 = 2048
+priv const VK_TRANSFER: u32 = 4096
+priv const VK_HOST: u32 = 16384
+priv const VK_SHADER_READ: u32 = 32
+priv const VK_SHADER_WRITE: u32 = 64
+priv const VK_COPY_READ: u32 = 2048
+priv const VK_COPY_WRITE: u32 = 4096
+priv const VK_HOST_READ: u32 = 8192
+priv const VK_11: u32 = 4198400
+
+priv struct Vulkan {
+    api: VkApi = VkApi {}, dir: str = "", instance: u64 = 0, device: u64 = 0, queue: u64 = 0,
+    memory: Vec<u32> = [], max_buffer: u64 = 0, subgroups: bool = false,
+    pool: u64 = 0, fence: u64 = 0, bindings: u64 = 0, layout: u64 = 0, descriptors: u64 = 0,
+    set: u64 = 0, commands: Vec<u64> = [], pipelines: Vec<u64> = [], staging: Buffer = Buffer {}
+}
+
+// Pairs of adjacent uint32_t fields in nested, little-endian Vulkan records.
+priv fn pair32(low: u64, high: u64) -> u64 { low | (high << 32) }
+
+priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
+    let a=d.vk.api
+    let list=Vec.filled<u64>(32,0)
+    let count: u32=32
+    check_driver(Gpu.vk_devices(a.vkEnumeratePhysicalDevices,d.vk.instance,mut count,mut list),"vkEnumeratePhysicalDevices")?
+    let physical: u64=0
+    let family: u32=0
+    let best: u64=0
+    let api: u32=0
+    let shared: u32=0
+    for i in 0..count.to_u64() {
+        let props=Vec.filled<u32>(256,0)
+        Gpu.vk_props(a.vkGetPhysicalDeviceProperties,list[i],mut props)
+        // VkPhysicalDeviceProperties.deviceType. Exclude CPU ICDs.
+        let rank: u64=match props[4] { 2=>3, 1=>2, 3=>1, _=>0 }
+        if rank<=best { continue }
+        let queues=Vec.filled<u32>(64*6,0)
+        let n: u32=64
+        Gpu.vk_queues(a.vkGetPhysicalDeviceQueueFamilyProperties,list[i],mut n,mut queues)
+        for j in 0..n.to_u64() {
+            if queues[6*j]&2 == 0 { continue }
+            physical=list[i]
+            family=j.to_u32()
+            best=rank
+            api=props[0]
+            // LP64 VkPhysicalDeviceLimits.maxStorageBufferRange / maxComputeSharedMemorySize.
+            d.vk.max_buffer=props[324/4].to_u64()
+            shared=props[512/4]
+            if queues[6*j]&1 == 0 { break }
+        }
+    }
+    if physical==0 { fail Problem { message: "no Vulkan GPU with a compute queue" } }
+    if version>=VK_11 && api>=VK_11 && shared>=16400 {
+        let fp=load_entry(d.lib,c"vkGetPhysicalDeviceProperties2")?
+        let sub=native(d,0,[1000094000,0,0,0])
+        let details=Vec.filled<u32>(256,0)
+        details[0]=1000059001
+        details[2]=(sub&4294967295).to_u32()
+        details[3]=(sub>>32).to_u32()
+        Gpu.vk_props(fp,physical,mut details)
+        let flags: [u32;4]=[0,0,0,0]
+        let _=Gpu.read_words(mut flags,sub+16,16)
+        d.vk.subgroups=flags[0]==32 && flags[1]&32 != 0 && flags[2]&20 == 20
+    }
+    d.vk.memory=Vec.filled<u32>(132,0)
+    Gpu.vk_props(a.vkGetPhysicalDeviceMemoryProperties,physical,mut d.vk.memory)
+    // VkDeviceQueueCreateInfo, one queue at priority 1.0.
+    let priority=native(d,0,[1065353216])
+    let queue=native(d,1,[2,0,pair32(0,family.to_u64()),1,priority])
+    let info=VkDeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue }
+    check_driver(Gpu.make_device(a.vkCreateDevice,physical,info,0,mut d.vk.device),"vkCreateDevice")?
+    let dev=d.vk.device
+    Gpu.vk_queue(a.vkGetDeviceQueue,dev,family,0,mut d.vk.queue)
+    let pool=VkCommandPoolCreateInfo { flags: 2, queue_family_index: family }
+    check_driver(Gpu.make_command_pool(a.vkCreateCommandPool,dev,pool,0,mut d.vk.pool),"vkCreateCommandPool")?
+    let cmds=VkCommandBufferAllocateInfo { command_pool: d.vk.pool, command_buffer_count: 5 }
+    d.vk.commands=Vec.filled<u64>(5,0)
+    check_driver(Gpu.vk_commands(a.vkAllocateCommandBuffers,dev,cmds,mut d.vk.commands),"vkAllocateCommandBuffers")?
+    check_driver(Gpu.make_fence(a.vkCreateFence,dev,VkFenceCreateInfo {},0,mut d.vk.fence),"vkCreateFence")?
+}
+
+priv fn vk_open(mut d: Device, dir: str) needs { Gpu, std.sys.Fs } fails { Problem } {
+    let a=vulkan_api(d.lib)?
+    d.vk.api=a.clone()
+    d.vk.dir=std.path.join(dir,"colibri-vulkan")
+    let version: u32=4194304
+    let enumerate=Gpu.symbol(d.lib,c"vkEnumerateInstanceVersion")
+    if enumerate!=0 { check_driver(Gpu.vk_version(enumerate,mut version),"vkEnumerateInstanceVersion")? }
+    let use_api: u64=if version>=VK_11 { VK_11.to_u64() } else { 4194304 }
+    let app=native(d,0,[0,0,0,0,0,pair32(0,use_api)])
+    let instance=VkInstanceCreateInfo { p_application_info: app }
+    check_driver(Gpu.make_instance(a.vkCreateInstance,instance,0,mut d.vk.instance),"vkCreateInstance")?
+    vk_choose(mut d,version)?
+    let dev=d.vk.device
+    // VkDescriptorSetLayoutBinding[2], storage buffers in the compute stage.
+    let entries=native(d,0,[pair32(0,7),pair32(1,32),0,pair32(1,7),pair32(1,32),0])
+    let desc=VkDescriptorSetLayoutCreateInfo { binding_count: 2, p_bindings: entries }
+    check_driver(Gpu.make_descriptor_set_layout(a.vkCreateDescriptorSetLayout,dev,desc,0,mut d.vk.bindings),"vkCreateDescriptorSetLayout")?
+    let layouts=native(d,0,[d.vk.bindings])
+    let params=native(d,1,[32,64])
+    let layout=VkPipelineLayoutCreateInfo { set_layout_count: 1, p_set_layouts: layouts,
+        push_constant_range_count: 1, p_push_constant_ranges: params }
+    check_driver(Gpu.make_pipeline_layout(a.vkCreatePipelineLayout,dev,layout,0,mut d.vk.layout),"vkCreatePipelineLayout")?
+    let pool=VkDescriptorPoolCreateInfo { max_sets: 1, pool_size_count: 1, p_pool_sizes: native(d,1,[pair32(7,2)]) }
+    check_driver(Gpu.make_descriptor_pool(a.vkCreateDescriptorPool,dev,pool,0,mut d.vk.descriptors),"vkCreateDescriptorPool")?
+    let set_info=VkDescriptorSetAllocateInfo { descriptor_pool: d.vk.descriptors, descriptor_set_count: 1, p_set_layouts: layouts }
+    check_driver(Gpu.vk_set(a.vkAllocateDescriptorSets,dev,set_info,mut d.vk.set),"vkAllocateDescriptorSets")?
+    d.vk.staging=vk_alloc(d,STAGING,true)?
+    d.vk.pipelines=Vec.filled<u64>(18,0)
+    d.vk.pipelines[11]=vk_program(d,11)?
+}
+
+priv fn vk_program(d: Device, kind: u64) -> u64 needs { Gpu, std.sys.Fs } fails { Problem } {
+    let path=std.path.join(d.vk.dir,"$kind.spv")
+    let code=std.sys.Fs.read_regular_bounded(path,1048576) ?? fail Problem { message: "cannot read $path" }
+    if code.len()<20 || code.len()%4!=0 || std.bytes.load_u32_le(code,0)!=119734787 {
+        fail Problem { message: "invalid SPIR-V module $path" }
+    }
+    let addr=Gpu.alloc(code.len())
+    if addr==0 { fail Problem { message: "SPIR-V host allocation failed" } }
+    defer Gpu.free(addr)
+    let _=Gpu.bytes(addr,code,code.len())
+    let a=d.vk.api
+    let dev=d.vk.device
+    let source=VkShaderModuleCreateInfo { code_size: code.len(), p_code: addr }
+    let module: u64=0
+    check_driver(Gpu.make_shader_module(a.vkCreateShaderModule,dev,source,0,mut module),"vkCreateShaderModule")?
+    defer Gpu.vk_drop(a.vkDestroyShaderModule,dev,module,0)
+    let entry=VkPipelineShaderStageCreateInfo { stage: 32, module, p_name: c"main".as_ptr() }
+    let info=VkComputePipelineCreateInfo { stage: entry, layout: d.vk.layout }
+    let pipeline: u64=0
+    check_driver(Gpu.vk_compute(a.vkCreateComputePipelines,dev,0,1,info,0,mut pipeline),"vkCreateComputePipelines $kind")?
+    pipeline
+}
+
+priv fn vk_prepare(mut d: Device) needs { Gpu, std.sys.Fs } fails { Problem } {
+    if !d.vk.subgroups { fail Problem { message: "graph needs Vulkan 1.1 and 32-lane compute subgroups with arithmetic and shuffle" } }
+    for i in 0..18 {
+        if i!=11 { d.vk.pipelines[i]=vk_program(d,i)? }
+    }
+}
+
+priv fn vk_clear(mut d: Device) needs { Gpu } {
+    if d.vk.device==0 { return }
+    let _=Gpu.single(d.vk.api.vkDeviceWaitIdle,d.vk.device)
+    for i in 0..d.vk.pipelines.len() {
+        if i!=11 && d.vk.pipelines[i]!=0 {
+            Gpu.vk_drop(d.vk.api.vkDestroyPipeline,d.vk.device,d.vk.pipelines[i],0)
+            d.vk.pipelines[i]=0
+        }
+    }
+}
+
+priv fn vk_close(d: Device) needs { Gpu } {
+    let dev=d.vk.device
+    let a=d.vk.api
+    if dev!=0 {
+        vk_free(d,d.vk.staging)
+        Gpu.vk_drop(a.vkDestroyCommandPool,dev,d.vk.pool,0)
+        Gpu.vk_drop(a.vkDestroyFence,dev,d.vk.fence,0)
+        Gpu.vk_drop(a.vkDestroyDescriptorPool,dev,d.vk.descriptors,0)
+        if d.vk.pipelines.len()>11 { Gpu.vk_drop(a.vkDestroyPipeline,dev,d.vk.pipelines[11],0) }
+        Gpu.vk_drop(a.vkDestroyPipelineLayout,dev,d.vk.layout,0)
+        Gpu.vk_drop(a.vkDestroyDescriptorSetLayout,dev,d.vk.bindings,0)
+        Gpu.vk_destroy(a.vkDestroyDevice,dev,0)
+    }
+    if d.vk.instance!=0 { Gpu.vk_destroy(a.vkDestroyInstance,d.vk.instance,0) }
+}
+
+priv fn vk_alloc(d: Device, size: u64, staging: bool) -> Buffer needs { Gpu } fails { Problem } {
+    if !staging && size>d.vk.max_buffer { fail Problem { message: "Vulkan storage buffer limit exceeded" } }
+    let dev=d.vk.device
+    let a=d.vk.api
+    let b=Buffer { size }
+    errdefer vk_free(d,b)
+    let info=VkBufferCreateInfo { size, usage: if staging { 3 } else { 35 } }
+    check_driver(Gpu.make_buffer(a.vkCreateBuffer,dev,info,0,mut b.handle),"vkCreateBuffer")?
+    let req: [u64;3]=[0,0,0]
+    Gpu.vk_require(a.vkGetBufferMemoryRequirements,dev,b.handle,mut req)
+    let flags: u32=if staging { 6 } else { 1 }
+    let n=d.vk.memory[0].to_u64()
+    let index: u64=0
+    while index<n {
+        if (req[2]&(1<<index))!=0 && (d.vk.memory[1+2*index]&flags)==flags { break }
+        index+=1
+    }
+    if index==n { fail Problem { message: "no Vulkan memory type for this buffer" } }
+    let alloc=VkMemoryAllocateInfo { allocation_size: req[0], memory_type_index: index.to_u32() }
+    check_driver(Gpu.vk_memory(a.vkAllocateMemory,dev,alloc,0,mut b.memory),"vkAllocateMemory")?
+    check_driver(Gpu.vk_attach(a.vkBindBufferMemory,dev,b.handle,b.memory,0),"vkBindBufferMemory")?
+    if staging { check_driver(Gpu.vk_map(a.vkMapMemory,dev,b.memory,0,size,0,mut b.host),"vkMapMemory")? }
+    b
+}
+
+priv fn vk_free(d: Device, b: Buffer) needs { Gpu } {
+    if b.host!=0 { Gpu.vk_unmap(d.vk.api.vkUnmapMemory,d.vk.device,b.memory) }
+    Gpu.vk_drop(d.vk.api.vkDestroyBuffer,d.vk.device,b.handle,0)
+    Gpu.vk_drop(d.vk.api.vkFreeMemory,d.vk.device,b.memory,0)
+}
+
+priv fn vk_bind(d: Device, w: Buffer, v: Buffer) needs { Gpu } fails { Problem } {
+    if w.handle==0 || v.handle==0 { fail Problem { message: "missing Vulkan storage buffer" } }
+    let wp=native(d,0,[w.handle,0,w.size])
+    let vp=native(d,1,[v.handle,0,v.size])
+    // Two VkWriteDescriptorSet records, one STORAGE_BUFFER per binding.
+    Gpu.vk_update(d.vk.api.vkUpdateDescriptorSets,d.vk.device,2,[
+        35,0,d.vk.set,0,pair32(1,7),0,wp,0,
+        35,0,d.vk.set,1,pair32(1,7),0,vp,0],0,0)
+}
+
+priv fn vk_begin(d: Device, index: u64) -> u64 needs { Gpu } fails { Problem } {
+    let cmd=d.vk.commands[index]
+    check_driver(Gpu.vk_begin(d.vk.api.vkBeginCommandBuffer,cmd,VkCommandBufferBeginInfo {}),"vkBeginCommandBuffer")?
+    cmd
+}
+
+priv fn vk_submit(d: Device, cmd: u64) needs { Gpu } fails { Problem } {
+    let a=d.vk.api
+    let info=VkSubmitInfo { command_buffer_count: 1, p_command_buffers: native(d,0,[cmd]) }
+    let fence=d.vk.fence
+    check_driver(Gpu.vk_submit(a.vkQueueSubmit,d.vk.queue,1,info,fence),"vkQueueSubmit")?
+    check_driver(Gpu.vk_wait(a.vkWaitForFences,d.vk.device,1,[fence],1,std.u64.MAX),"vkWaitForFences")?
+    check_driver(Gpu.vk_reset(a.vkResetFences,d.vk.device,1,[fence]),"vkResetFences")?
+}
+
+priv fn vk_finish(d: Device, cmd: u64) needs { Gpu } fails { Problem } {
+    check_driver(Gpu.single(d.vk.api.vkEndCommandBuffer,cmd),"vkEndCommandBuffer")?
+    vk_submit(d,cmd)?
+}
+
+priv fn vk_sync(d: Device, cmd: u64, src: u32, writes: u32, dst: u32, reads: u32) needs { Gpu } {
+    let dep=VkMemoryBarrier { src_access_mask: writes, dst_access_mask: reads }
+    Gpu.vk_barrier(d.vk.api.vkCmdPipelineBarrier,cmd,src,dst,0,1,dep,0,0,0,0)
+}
+
+priv fn vk_inputs(d: Device, cmd: u64) needs { Gpu } {
+    vk_sync(d,cmd,VK_TRANSFER|VK_COMPUTE,VK_COPY_WRITE|VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE)
+    Gpu.vk_bind(d.vk.api.vkCmdBindDescriptorSets,cmd,1,d.vk.layout,0,1,[d.vk.set],0,0)
+}
+
+priv fn vk_output(d: Device, cmd: u64, src: u64, dst: u64, n: u64) needs { Gpu } {
+    vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_TRANSFER,VK_COPY_READ)
+    Gpu.vk_copy(d.vk.api.vkCmdCopyBuffer,cmd,d.scratch.handle,d.vk.staging.handle,1,[src,dst,n])
+    vk_sync(d,cmd,VK_TRANSFER,VK_COPY_WRITE,VK_HOST,VK_HOST_READ)
+}
+
+priv fn vk_dispatch(d: Device, cmd: u64, kind: u64, op: [u32], groups: u32) needs { Gpu } {
+    let a=d.vk.api
+    let width: u32=if groups<65535 { groups } else { 65535 }
+    Gpu.vk_pipeline(a.vkCmdBindPipeline,cmd,1,d.vk.pipelines[kind])
+    Gpu.vk_push(a.vkCmdPushConstants,cmd,d.vk.layout,32,0,(op.len()*4).to_u32(),op)
+    Gpu.vk_grid(a.vkCmdDispatch,cmd,width,(groups+width-1)/width,1)
+}
+
+priv fn vk_write(d: Device, b: Buffer, offset: u64, raw: [u8], floats: [f32]) needs { Gpu } fails { Problem } {
+    let size=raw.len()+4*floats.len()
+    let at: u64=0
+    while at<size {
+        let n=std.num.min(STAGING,size-at)
+        if raw.is_empty() { let _=Gpu.floats(d.vk.staging.host,floats[at/4..(at+n)/4],n) }
+        else { let _=Gpu.bytes(d.vk.staging.host,raw[at..at+n],n) }
+        let cmd=vk_begin(d,0)?
+        Gpu.vk_copy(d.vk.api.vkCmdCopyBuffer,cmd,d.vk.staging.handle,b.handle,1,[0,offset+at,(n+3)/4*4])
+        vk_finish(d,cmd)?
+        at+=n
+    }
+}
+
+priv fn vk_pack(d: Device, part: [u8], op: [u32]) needs { Gpu } fails { Problem } {
+    let _=Gpu.bytes(d.vk.staging.host,part,part.len())
+    let cmd=vk_begin(d,0)?
+    Gpu.vk_copy(d.vk.api.vkCmdCopyBuffer,cmd,d.vk.staging.handle,d.weights.handle,1,[0,d.words*4,(part.len()+3)/4*4])
+    vk_inputs(d,cmd)
+    vk_dispatch(d,cmd,0,op,op[1])
+    vk_finish(d,cmd)?
+}
+
+priv fn vk_project(d: Device, b: Buffer, x: [f32], mut y: [f32], inner: u64, dtype: u64)
+    needs { Gpu } fails { Problem } {
+    vk_bind(d,b,d.scratch)?
+    let _=Gpu.floats(d.vk.staging.host,x,x.len()*4)
+    let cmd=vk_begin(d,0)?
+    Gpu.vk_copy(d.vk.api.vkCmdCopyBuffer,cmd,d.vk.staging.handle,d.scratch.handle,1,[0,0,x.len()*4])
+    vk_inputs(d,cmd)
+    let cols=x.len().to_u32()
+    let rows=y.len().to_u32()
+    if inner>0 {
+        vk_dispatch(d,cmd,11,[cols,rows,inner.to_u32(),1],inner.to_u32())
+        vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ)
+    }
+    let mode: u32=if inner>0 { 2 } else { dtype.to_u32() }
+    vk_dispatch(d,cmd,11,[cols,rows,inner.to_u32(),mode],rows)
+    vk_output(d,cmd,x.len()*4,0,y.len()*4)
+    vk_finish(d,cmd)?
+    let _=Gpu.load(mut y,d.vk.staging.host,y.len()*4)
+}
+
+priv fn vk_record(d: Device, commands: [u32], mode: u64) needs { Gpu } fails { Problem } {
+    let cmd=vk_begin(d,mode+1)?
+    let copy=d.vk.api.vkCmdCopyBuffer
+    Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[0,0,(d.dim+8)*4])
+    if mode>=2 {
+        for r in 1..4 {
+            Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[(8+r*d.dim)*4,(8+r*d.pitch)*4,d.dim*4])
+        }
+    }
+    vk_inputs(d,cmd)
+    let projection=false
+    let source: u32=0
+    for i in 0..commands.len()/16 {
+        let op=shape_op(commands[i*16..i*16+16],mode>=2,d.pitch)
+        let matrix=op[0]==1 || op[0]>=12
+        // Adjacent projections of the same input have disjoint destinations.
+        if i>0 && !(projection && matrix && source==op[3]) {
+            vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE)
+        }
+        projection=matrix
+        source=op[3]
+        vk_dispatch(d,cmd,op[0].to_u64(),op,op[1])
+    }
+    if mode%2==1 { vk_output(d,cmd,4,4,if mode>=2 { 16 } else { 4 }) }
+    check_driver(Gpu.single(d.vk.api.vkEndCommandBuffer,cmd),"vkEndCommandBuffer")?
+}
+
+priv fn vk_step(d: Device, mode: u64) needs { Gpu } fails { Problem } {
+    vk_submit(d,d.vk.commands[mode+1])?
+}
+
+priv fn vk_read(d: Device, offset: u64, mut output: [f32]) needs { Gpu } fails { Problem } {
+    let cmd=vk_begin(d,0)?
+    let n=output.len()*4
+    vk_output(d,cmd,offset*4,0,n)
+    vk_finish(d,cmd)?
+    let _=Gpu.load(mut output,d.vk.staging.host,n)
+}

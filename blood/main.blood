@@ -1,7 +1,7 @@
 namespace colibri
 
 priv const HELP: str = """
-Colibri Blood 0.3  /  CPU, CUDA, Vulkan
+Colibri Blood 0.4  /  CPU, CUDA, Vulkan
   colibri-blood convert HF_MODEL NEW_DIRECTORY
   colibri-blood info MODEL
   colibri-blood encode MODEL "text"
@@ -21,7 +21,7 @@ Select --backend cpu|cuda|vulkan. Default 64 tokens and 4 cached experts per lay
 In chat, use /reset to forget the conversation and /quit to exit.
 """
 
-priv struct Settings { sampling: Sampling = Sampling {}, context: u64 = 0, batch: bool = true, graph: str = "auto", backend: str = "cpu", port: u64 = 8080, gpu_mib: u64 = 2560, tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
+priv struct Settings { repetitions: u64 = 5, sampling: Sampling = Sampling {}, context: u64 = 0, batch: bool = true, graph: str = "auto", backend: str = "cpu", port: u64 = 8080, gpu_mib: u64 = 2560, tokens: u64 = 64, capacity: u64 = 4, stats: bool = false }
 
 priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Problem } {
     let settings = Settings { capacity: std.num.min(c.experts, 4), tokens: std.num.min(c.limit, 64) }
@@ -63,6 +63,8 @@ priv fn options(args: Vec<str>, start: u64, c: Config) -> Settings fails { Probl
         let n = std.num.parse_u64(args[i]) ?? 0
         if flag == "--ctx-size" && args[1].ends_with(".gguf") && n >= 1 && n <= c.limit {
             settings.context = n
+        } else if flag == "--repetitions" && (args[0] == "bench" || args[0] == "bench_ids") && n >= 1 && n <= 100 {
+            settings.repetitions = n
         } else if flag == "--batch" && args[1].ends_with(".gguf") && (n == 1 || n == 4) {
             settings.batch = n == 4
         } else if flag == "--cache" && !args[1].ends_with(".gguf") && n >= 1 && n <= c.experts {
@@ -129,21 +131,6 @@ priv fn report(m: Model, started: u64, first: u64, finished: u64, steps: u64)
     std.sys.Stdio.eprintln("Generated $steps tokens | prompt + decode ${ms} ms | first $ttft ms | decode ${rate / 100}.$pad$hundredths tok/s$suffix")
 }
 
-priv fn by_id(mut m: Model, files: [std.ReadMap], ids: Vec<u64>, count: u64, stats: bool) -> Vec<u64>
-    needs { std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem } {
-    let start = std.sys.Clock.now()
-    let next = prefill(mut m, files, ids)?
-    let first = std.sys.Clock.now()
-    let result: Vec<u64> = []
-    let lookup = new_lookup(m.batch, ids)
-    for i in 0..count {
-        result.push(next)
-        if i + 1 < count { next = advance(mut m, files, mut lookup, next, count-i-1)? }
-    }
-    if stats { report(m, start, first, std.sys.Clock.now(), count) }
-    move result
-}
-
 priv fn numeric(command: str, arg: str, mut m: Model, files: [std.ReadMap], settings: Settings) -> u8
     needs { std.sys.Fs, std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError, std.json.Bad } {
     let ids: Vec<u64> = []
@@ -163,7 +150,9 @@ priv fn numeric(command: str, arg: str, mut m: Model, files: [std.ReadMap], sett
         ids = std.json.decode<Vec<u64>>(arg)?
     }
     check_prompt(m.config, ids, count, 0)?
-    let result = by_id(mut m, files, ids, count, settings.stats)?
+    let trial = by_id(mut m, files, ids, count)?
+    if settings.stats { report(m, trial.start, trial.first, trial.done, count) }
+    let result = trial.tokens
     std.sys.Stdio.write_out("${std.json.encode(result)}\n")?
     if command == "verify" {
         let matches: u64 = 0
@@ -292,6 +281,15 @@ priv fn run_gg(args: Vec<str>, start: u64) -> u8
     if command == "verify" || command == "ids" {
         return numeric(command, args[2], mut m, files, settings)?
     }
+    if command == "bench" || command == "bench_ids" {
+        let ids = if command == "bench_ids" {
+            std.json.decode<Vec<u64>>(args[2])?
+        } else {
+            with_bos(c, encode(gg_tokenizer(m.gg[0].file, c.vocab)?, args[2])?, true)
+        }
+        benchmark(mut m, files, ids, settings)?
+        return 0
+    }
     let tok = gg_tokenizer(m.gg[0].file, c.vocab)?
     converse(args, mut m, files, tok, settings)?
 }
@@ -312,19 +310,21 @@ priv fn converse(args: Vec<str>, mut m: Model, files: [std.ReadMap], tok: Tokeni
 }
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    provide { Gpu, std.tasks.PoolTasks } {
-        run(std.os.args()) catch {
-            Problem { message } => {
-                std.sys.Stdio.eprintln("colibri-blood: $message")
-                2
-            },
-            std.sys.IoError { path, kind } => {
-                std.sys.Stdio.eprintln("colibri-blood: $path ${kind.message()}")
-                2
-            },
-            std.json.Bad { at, expected, .. } => {
-                std.sys.Stdio.eprintln("colibri-blood: invalid JSON at byte $at, expected $expected")
-                2
+    provide { std.Unsafe } {
+        provide { Gpu, std.tasks.PoolTasks } {
+            run(std.os.args()) catch {
+                Problem { message } => {
+                    std.sys.Stdio.eprintln("colibri-blood: $message")
+                    2
+                },
+                std.sys.IoError { path, kind } => {
+                    std.sys.Stdio.eprintln("colibri-blood: $path ${kind.message()}")
+                    2
+                },
+                std.json.Bad { at, expected, .. } => {
+                    std.sys.Stdio.eprintln("colibri-blood: invalid JSON at byte $at, expected $expected")
+                    2
+                }
             }
         }
     }

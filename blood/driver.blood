@@ -1,0 +1,238 @@
+namespace colibri
+
+// One owner per model. The only foreign code on the host is libc and the
+// vendor driver. The caller never gets to supply a library or shader path.
+extern service Gpu {
+    fn open(name: std.ffi.CStr, flags: i32) -> u64 = "dlopen"
+    fn symbol(lib: u64, name: std.ffi.CStr) -> u64 = "dlsym"
+    fn close(lib: u64) -> i32 = "dlclose"
+    fn link(path: std.ffi.CStr, mut out: [u8]) -> i64 = "readlink"
+    fn alloc(size: u64) -> u64 = "malloc"
+    fn free(addr: u64) = "free"
+    fn bytes(dst: u64, @ptr data: [u8], n: u64) -> u64 = "memcpy"
+    fn floats(dst: u64, @ptr data: [f32], n: u64) -> u64 = "memcpy"
+    fn words(dst: u64, @ptr data: [u32], n: u64) -> u64 = "memcpy"
+    fn wide(dst: u64, @ptr data: [u64], n: u64) -> u64 = "memcpy"
+    fn load(@ptr mut out: [f32], src: u64, n: u64) -> u64 = "memcpy"
+    fn read_words(@ptr mut out: [u32], src: u64, n: u64) -> u64 = "memcpy"
+
+    // CUDA Driver API. Pointers and size_t are 64 bits on Linux x86-64.
+    @indirect fn init(fp: u64, flags: u32) -> i32
+    @indirect fn device(fp: u64, mut dev: i32, index: i32) -> i32
+    @indirect fn retain(fp: u64, mut ctx: u64, dev: i32) -> i32
+    @indirect fn release(fp: u64, dev: i32) -> i32
+    @indirect fn single(fp: u64, handle: u64) -> i32
+    @indirect fn module(fp: u64, mut handle: u64, path: std.ffi.CStr) -> i32
+    @indirect fn function(fp: u64, mut handle: u64, module: u64, name: std.ffi.CStr) -> i32
+    @indirect fn stream(fp: u64, mut handle: u64, flags: u32) -> i32
+    @indirect fn mem_info(fp: u64, mut available: u64, mut total: u64) -> i32
+    @indirect fn malloc(fp: u64, mut address: u64, size: u64) -> i32
+    @indirect fn pinned(fp: u64, mut address: u64, size: u64, flags: u32) -> i32
+    @indirect fn upload(fp: u64, dst: u64, @ptr data: [u8], n: u64) -> i32
+    @indirect fn upload_f(fp: u64, dst: u64, @ptr data: [f32], n: u64) -> i32
+    @indirect fn download(fp: u64, @ptr mut out: [f32], src: u64, n: u64) -> i32
+    @indirect fn transfer(fp: u64, dst: u64, src: u64, size: u64, stream: u64) -> i32
+    @indirect fn kernel(fp: u64, fun: u64, x: u32, y: u32, z: u32, bx: u32, by: u32, bz: u32,
+        shared: u32, stream: u64, @ptr args: [u64], extra: u64) -> i32
+    @indirect fn capture(fp: u64, stream: u64, mode: u32) -> i32
+    @indirect fn finish(fp: u64, stream: u64, mut graph: u64) -> i32
+    @indirect fn instantiate(fp: u64, mut exec: u64, graph: u64, flags: u64) -> i32
+    @indirect fn launch(fp: u64, graph: u64, stream: u64) -> i32
+
+    // Vulkan entry points. All structure arguments are borrowed for a call.
+    @indirect fn make_instance(fp: u64, info: VkInstanceCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_device(fp: u64, parent: u64, info: VkDeviceCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_command_pool(fp: u64, parent: u64, info: VkCommandPoolCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_descriptor_set_layout(fp: u64, parent: u64, info: VkDescriptorSetLayoutCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_pipeline_layout(fp: u64, parent: u64, info: VkPipelineLayoutCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_descriptor_pool(fp: u64, parent: u64, info: VkDescriptorPoolCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_shader_module(fp: u64, parent: u64, info: VkShaderModuleCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_fence(fp: u64, parent: u64, info: VkFenceCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn make_buffer(fp: u64, parent: u64, info: VkBufferCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn vk_version(fp: u64, mut version: u32) -> i32
+    @indirect fn vk_devices(fp: u64, instance: u64, mut count: u32, @ptr mut physical: [u64]) -> i32
+    @indirect fn vk_props(fp: u64, physical: u64, @ptr mut data: [u32])
+    @indirect fn vk_queues(fp: u64, physical: u64, mut count: u32, @ptr mut queues: [u32])
+    @indirect fn vk_queue(fp: u64, dev: u64, family: u32, index: u32, mut queue: u64)
+    @indirect fn vk_commands(fp: u64, dev: u64, info: VkCommandBufferAllocateInfo, @ptr mut out: [u64]) -> i32
+    @indirect fn vk_set(fp: u64, dev: u64, info: VkDescriptorSetAllocateInfo, mut out: u64) -> i32
+    @indirect fn vk_compute(fp: u64, dev: u64, cache: u64, n: u32, info: VkComputePipelineCreateInfo,
+        allocator: u64, mut out: u64) -> i32
+    @indirect fn vk_require(fp: u64, dev: u64, buf: u64, @ptr mut req: [u64])
+    @indirect fn vk_memory(fp: u64, dev: u64, info: VkMemoryAllocateInfo, allocator: u64, mut memory: u64) -> i32
+    @indirect fn vk_attach(fp: u64, dev: u64, buf: u64, memory: u64, offset: u64) -> i32
+    @indirect fn vk_map(fp: u64, dev: u64, memory: u64, offset: u64, size: u64, flags: u32, mut dst: u64) -> i32
+    @indirect fn vk_unmap(fp: u64, dev: u64, memory: u64)
+    @indirect fn vk_drop(fp: u64, parent: u64, handle: u64, allocator: u64)
+    @indirect fn vk_destroy(fp: u64, handle: u64, allocator: u64)
+    @indirect fn vk_update(fp: u64, dev: u64, count: u32, @ptr writes: [u64], copies: u32, src: u64)
+    @indirect fn vk_begin(fp: u64, cmd: u64, info: VkCommandBufferBeginInfo) -> i32
+    @indirect fn vk_copy(fp: u64, cmd: u64, src: u64, dst: u64, count: u32, @ptr regions: [u64])
+    @indirect fn vk_bind(fp: u64, cmd: u64, point: u32, layout: u64, first: u32,
+        n: u32, @ptr sets: [u64], offsets: u32, dynamic: u64)
+    @indirect fn vk_pipeline(fp: u64, cmd: u64, point: u32, pipeline: u64)
+    @indirect fn vk_push(fp: u64, cmd: u64, layout: u64, stage: u32, offset: u32,
+        size: u32, @ptr params: [u32])
+    @indirect fn vk_grid(fp: u64, cmd: u64, x: u32, y: u32, z: u32)
+    @indirect fn vk_barrier(fp: u64, cmd: u64, src: u32, dst: u32, flags: u32, n: u32,
+        barrier: VkMemoryBarrier, buffers: u32, buf: u64, images: u32, img: u64)
+    @indirect fn vk_submit(fp: u64, queue: u64, count: u32, info: VkSubmitInfo, fence: u64) -> i32
+    @indirect fn vk_wait(fp: u64, dev: u64, n: u32, @ptr fences: [u64], all: u32, timeout: u64) -> i32
+    @indirect fn vk_reset(fp: u64, dev: u64, n: u32, @ptr fences: [u64]) -> i32
+}
+
+priv const STAGING: u64 = 8388608
+priv const TILE: u64 = 134217728
+
+@derive(Copy)
+priv struct Buffer { handle: u64 = 0, memory: u64 = 0, host: u64 = 0, size: u64 = 0 }
+priv struct GpuSlot { tiles: Vec<Buffer> = [], id: u64, rows: u64, cols: u64, inner: u64, dtype: u64 }
+priv struct Device {
+    lib: u64, cuda: bool, scratchpad: u64, cu: Cuda = Cuda {}, vk: Vulkan = Vulkan {},
+    weights: Buffer = Buffer {}, scratch: Buffer = Buffer {}, slots: Map<u64,GpuSlot> = Map.new(),
+    dim: u64 = 0, words: u64 = 0, pitch: u64 = 0, logits: u64 = 0, vocab: u64 = 0, ready: bool = false
+}
+
+priv fn check_driver(rc: i32, op: str) fails { Problem } {
+    if rc != 0 { fail Problem { message: "$op failed ($rc)" } }
+}
+
+// Scratch slots hold nested ABI records until a synchronous driver call
+// returns. Drivers only retain handles, never addresses of Blood objects.
+priv fn native(d: Device, slot: u64, values: [u64]) -> u64 needs { Gpu } {
+    assert slot < 32 && values.len() <= 32
+    let at = d.scratchpad + slot * 256
+    let _ = Gpu.wide(at, values, values.len()*8)
+    at
+}
+
+priv fn gpu_open(backend: str) -> u64 needs { Gpu, std.sys.Fs } fails { Problem } {
+    if backend == "cpu" { return 0 }
+    let cuda = backend == "cuda"
+    if !cuda && backend != "vulkan" { fail Problem { message: "expected cpu, cuda or vulkan" } }
+    let buf = Vec.filled<u8>(4096, 0)
+    let n = Gpu.link(c"/proc/self/exe", mut buf)
+    if n <= 0 || n >= 4096 { fail Problem { message: "cannot locate GPU program directory" } }
+    let path = std.text.from_utf8_slice(buf[..n.to_u64()]) ?? fail Problem { message: "invalid executable path" }
+    let dir = std.path.parent(path) ?? fail Problem { message: "no executable directory" }
+    let lib = if cuda { Gpu.open(c"libcuda.so.1",2) } else { Gpu.open(c"libvulkan.so.1",2) }
+    if lib == 0 { fail Problem { message: "cannot load $backend driver" } }
+    let d = Device { lib, cuda, scratchpad: Gpu.alloc(8192) }
+    errdefer destroy_device(mut d)
+    if d.scratchpad == 0 { fail Problem { message: "driver scratchpad allocation failed" } }
+    if cuda { cu_open(mut d, dir)? } else { vk_open(mut d, dir)? }
+    std.hot.box_new(move d)
+}
+
+priv fn gpu_close(device: u64) needs { Gpu } {
+    if device == 0 { return }
+    let d = std.hot.box_into_inner<Device>(device)
+    destroy_device(mut d)
+}
+
+priv fn destroy_device(mut d: Device) needs { Gpu } {
+    clear_graph(mut d)
+    for slot in d.slots.values_view() { discard(d, slot) }
+    if d.cuda { cu_close(d) } else { vk_close(d) }
+    Gpu.free(d.scratchpad)
+    let _ = Gpu.close(d.lib)
+}
+
+priv fn clear_graph(mut d: Device) needs { Gpu } {
+    if d.cuda { cu_clear(mut d) } else { vk_clear(mut d) }
+    release_buffer(d,d.weights)
+    release_buffer(d,d.scratch)
+    d.weights = Buffer {}
+    d.scratch = Buffer {}
+    d.ready = false
+}
+
+priv fn storage(d: Device, bytes: u64) -> Buffer needs { Gpu } fails { Problem } {
+    if bytes == 0 || bytes > 4294967295 { fail Problem { message: "invalid GPU allocation size" } }
+    if d.cuda { return cu_alloc(d,bytes)? }
+    vk_alloc(d,bytes,false)?
+}
+
+priv fn release_buffer(d: Device, b: Buffer) needs { Gpu } {
+    if b.handle == 0 { return }
+    if d.cuda { cu_free(d,b) } else { vk_free(d,b) }
+}
+
+priv fn discard(d: Device, s: GpuSlot) needs { Gpu } {
+    for tile in s.tiles { release_buffer(d,tile) }
+}
+
+priv fn send_data(d: Device, b: Buffer, offset: u64, raw: [u8], floats: [f32]) needs { Gpu } fails { Problem } {
+    let n = raw.len()+floats.len()*4
+    if n == 0 || offset > b.size || n > b.size-offset || (!raw.is_empty() && !floats.is_empty()) {
+        fail Problem { message: "invalid GPU upload span" }
+    }
+    if d.cuda { cu_write(d,b,offset,raw,floats)? }
+    else { vk_write(d,b,offset,raw,floats)? }
+}
+
+// Matrices are split at row boundaries for the mandatory 128 MiB Vulkan
+// storage range. A transient matrix never survives a call, even on failure.
+priv fn dispatch(device: u64, key: u64, id: u64, dtype: u64, inner: u64, raw: [u8], dense: [f32],
+    scales: [f32], x: [f32], rows: u64) -> Vec<f32> needs { Gpu } fails { Problem } {
+    let cols = x.len()
+    let bytes = raw.len() + dense.len()*4
+    if device == 0 || rows == 0 || cols == 0 || bytes == 0 || rows > 2147483647 || cols > 2147483647 ||
+       bytes % rows != 0 || bytes/rows > TILE { fail Problem { message: "invalid GPU matrix dimensions" } }
+    let height = if inner == 0 { TILE / (bytes/rows) } else { rows }
+    if cols > STAGING/4 || std.num.min(height,rows) > STAGING/4 {
+        fail Problem { message: "projection exceeds GPU staging capacity" }
+    }
+    let d = std.hot.box_take<Device>(device)
+    defer std.hot.box_put(device, move d)
+    let index = if key >= 1000000 { 2000000 } else { key*2 + (if inner == 0 { 0 } else { 1 }) }
+    let slot = d.slots.remove(index) ?? GpuSlot { id, rows, cols, inner, dtype }
+    errdefer discard(d,slot)
+    if slot.cols != cols || slot.rows != rows || slot.dtype != dtype || slot.inner != inner {
+        fail Problem { message: "GPU cache key reused for different dimensions" }
+    }
+    let out = Vec.filled<f32>(rows,0.0)
+    let first: u64 = 0
+    while first < rows {
+        let n = std.num.min(rows-first,height)
+        let i = if key >= 1000000 { 0 } else { first/height }
+        let fresh = i == slot.tiles.len()
+        let stride = bytes / rows
+        let aligned = (n*stride+3)/4*4
+        if fresh { slot.tiles.push(storage(d,aligned+scales.len()*4)?) }
+        let b = slot.tiles[i]
+        if fresh || slot.id != id {
+            if dense.is_empty() {
+                send_data(d,b,0,raw[first*stride..(first+n)*stride],[])?
+            } else {
+                send_data(d,b,0,[],dense[first*cols..(first+n)*cols])?
+            }
+            if !scales.is_empty() { send_data(d,b,aligned,[],scales)? }
+        }
+        let size = (n+cols+inner)*4
+        if d.scratch.size < size {
+            release_buffer(d,d.scratch)
+            d.scratch = Buffer {}
+            d.scratch = storage(d,size)?
+        }
+        if d.cuda { cu_project(d,b,x,mut out[first..first+n],inner,dtype)? }
+        else { vk_project(d,b,x,mut out[first..first+n],inner,dtype)? }
+        if key >= 1000000 {
+            release_buffer(d,b)
+            slot.tiles.clear()
+        }
+        first += n
+    }
+    slot.id = id
+    if key < 1000000 { d.slots.insert(index,move slot) }
+    move out
+}
+
+priv fn load_entry(lib: u64, name: std.ffi.CStr) -> u64 needs { Gpu } fails { Problem } {
+    let address=Gpu.symbol(lib,name)
+    if address==0 {
+        let entry=name.to_str() ?? "unknown"
+        fail Problem { message: "missing GPU driver function $entry" }
+    }
+    address
+}

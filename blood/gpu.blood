@@ -1,56 +1,12 @@
 namespace colibri
 
-// A device belongs to one model. Dense keys identify immutable matrices.
-// Expert keys identify Blood's LRU slots, and id changes on replacement.
-// All buffers are borrowed for a single call, never retained by the driver.
-extern service Gpu {
-    fn begin(device: u64, weights: u64, scratch: u64, dim: u64, mut error: [u8]) -> i32 = "colibri_graph_begin"
-    fn put(device: u64, offset: u64, dtype: u64, raw: [u8], mut error: [u8]) -> i32 = "colibri_graph_put"
-    fn record(device: u64, plan: [u32], body: u64, mut error: [u8]) -> i32 = "colibri_graph_record"
-    fn step(device: u64, x: [f32], pos: u64, predict: u32, mut answer: [u32], mut error: [u8]) -> i32 = "colibri_graph_step"
-    fn logits(device: u64, mut out: [f32], mut error: [u8]) -> i32 = "colibri_graph_logits"
-    fn clear(device: u64) = "colibri_graph_clear"
-    fn open(kind: u32, mut error: [u8]) -> u64 = "colibri_gpu_open"
-    fn close(device: u64) = "colibri_gpu_close"
-    fn dense(device: u64, key: u64, w: [f32], x: [f32], mut y: [f32], mut error: [u8]) -> i32 = "colibri_gpu_dense"
-    fn packed(device: u64, key: u64, dtype: u64, raw: [u8], x: [f32], mut y: [f32],
-        mut error: [u8]) -> i32 = "colibri_gpu_packed"
-    fn expert(device: u64, key: u64, id: u64, w: [u8], scales: [f32], x: [f32], inner: u64,
-        mut y: [f32], mut error: [u8]) -> i32 = "colibri_gpu_expert"
-}
-
-priv fn gpu_error(error: [u8]) -> Problem {
-    let n = std.bytes.find_byte(error, 0, error.len(), 0)
-    Problem { message: std.text.from_utf8_lossy(error[..n]) }
-}
-
-priv fn gpu_open(backend: str) -> u64 needs { Gpu } fails { Problem } {
-    let kind: u32 = match backend {
-        "cpu" => return 0,
-        "cuda" => 1,
-        "vulkan" => 2,
-        _ => fail Problem { message: "unknown backend $backend (expected cpu, cuda or vulkan)" }
-    }
-    let error = std.bytes.Bytes.zeroed(256)
-    let device = Gpu.open(kind, mut error)
-    if device == 0 { fail gpu_error(error) }
-    device
-}
-
-priv fn gpu_close(device: u64) needs { Gpu } {
-    if device != 0 { Gpu.close(device) }
-}
-
 priv fn gpu_matvec(device: u64, key: u64, w: [f32], x: [f32]) -> Vec<f32>
     needs { Gpu, std.tasks.Tasks } fails { Problem } {
     if x.is_empty() || w.is_empty() || w.len() % x.len() != 0 {
         fail Problem { message: "invalid projection dimensions" }
     }
     if device == 0 { return matvec(w, x) }
-    let y = Vec.filled<f32>(w.len() / x.len(), 0.0)
-    let error = std.bytes.Bytes.zeroed(256)
-    if Gpu.dense(device, key, w, x, mut y, mut error) != 0 { fail gpu_error(error) }
-    move y
+    dispatch(device,key,0,0,0,[],w,[],x,w.len()/x.len())?
 }
 
 // The GPU fuses gate, SiLU and up, then applies down. Blood retains top-k
@@ -61,12 +17,7 @@ priv fn gpu_expert(device: u64, key: u64, id: u64, data: [u8], scales: [f32], x:
        3 * inner * x.len() > 4294967295 || data.len() != 3 * inner * x.len() || scales.len() != 2 * inner + x.len() {
         fail Problem { message: "invalid GPU expert or dimensions" }
     }
-    let y = Vec.filled<f32>(x.len(), 0.0)
-    let error = std.bytes.Bytes.zeroed(256)
-    if Gpu.expert(device, key, id, data, scales, x, inner, mut y, mut error) != 0 {
-        fail gpu_error(error)
-    }
-    move y
+    dispatch(device,key,id,0,inner,data,[],scales,x,x.len())?
 }
 
 // GGUF K-quants stay compressed on the device. Read one 256-element block
@@ -84,8 +35,5 @@ priv fn gpu_packed(device: u64, key: u64, dtype: u64, raw: [u8], x: [f32], rows:
        raw.len() / bytes / rows != x.len() / 256 {
         fail Problem { message: "invalid packed GPU matrix dimensions" }
     }
-    let y = Vec.filled<f32>(rows, 0.0)
-    let error = std.bytes.Bytes.zeroed(256)
-    if Gpu.packed(device, key, dtype, raw, x, mut y, mut error) != 0 { fail gpu_error(error) }
-    move y
+    dispatch(device,key,0,dtype,0,raw,[],[],x,rows)?
 }

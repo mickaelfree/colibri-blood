@@ -2,7 +2,7 @@ namespace colibri
 
 @derive(Copy)
 priv struct Sampling {
-    temperature: f32 = 0.0, k: u64 = 40, p: f32 = 1.0, seed: u64 = 42
+    ignore_eos: bool = false, temperature: f32 = 0.0, k: u64 = 40, p: f32 = 1.0, seed: u64 = 42
 }
 
 priv fn check_sampling(s: Sampling) fails { Problem } {
@@ -83,4 +83,53 @@ test "lookup uses earlier tokens only and supports overlapping suffixes" {
     assert repeat_distance([4, 4, 4, 4]) == 1
     assert repeat_distance([9, 1, 7, 9, 1, 3, 9]) == 3
     assert repeat_distance([9, 1, 7, 9, 2, 3, 9]) == 0
+}
+
+// In a fixed-length run an end marker must be excluded before choosing
+// the next token, otherwise the model starts another turn in the middle.
+priv fn end_markers(g: GgFile, c: Config) -> Vec<u64> {
+    let markers: Vec<u64> = []
+    for id in 0..g.tokens.len() {
+        let name = g.tokens[id]
+        if c.eos == .Some(id) || name == "<|im_end|>" || name == "<|endoftext|>" ||
+           name == "<|eot_id|>" || name == "<|end_of_text|>" || name == "<end_of_turn>" ||
+           name == "</s>" || name == "<|fim_pad|>" || name == "<|repo_name|>" || name == "<|file_sep|>" {
+            markers.push(id)
+        }
+    }
+    if c.eos is .Some(id) { if id >= g.tokens.len() { markers.push(id) } }
+    move markers
+}
+
+priv fn excluded(ids: [u64], token: u64) -> bool {
+    for id in ids { if id == token { return true } }
+    false
+}
+
+priv fn mask_end(mut logits: [f32], ids: [u64]) fails { Problem } {
+    if ids.len() >= logits.len() { fail Problem { message: "no non-terminal token in vocabulary" } }
+    for id in ids {
+        if id >= logits.len() { fail Problem { message: "invalid end token" } }
+        logits[id] = -std.f32.MAX
+    }
+}
+
+// Read one row only when the GPU winner is suppressed. In a verified
+// batch, this must use the logits of that row, not the last draft.
+priv fn filtered_token(device: u64, vocab: u64, row: u64, winner: u64, ids: [u64])
+    -> u64 needs { Gpu } fails { Problem } {
+    if !excluded(ids, winner) { return winner }
+    let logits = Vec.filled<f32>(vocab, 0.0)
+    gpu_logits(device, row, mut logits)?
+    mask_end(mut logits, ids)?
+    argmax(logits)?
+}
+
+test "fixed-length decoding excludes all end markers before selecting a token" {
+    let scores: [f32;4] = [-1.0, 3.0, 1.0, 2.0]
+    assert argmax(scores)? == 1
+    mask_end(mut scores, [1,3])?
+    assert argmax(scores)? == 2
+    assert (try mask_end(mut scores, [4])).is_err()
+    assert (try mask_end(mut scores, [0,1,2,3])).is_err()
 }

@@ -1,0 +1,127 @@
+namespace colibri
+
+// Linux LP64 records from the Vulkan 1.1 ABI. Driver pointers, device
+// addresses, VkDeviceSize and non-dispatchable handles are 64 bits.
+
+@repr(C) @derive(Copy)
+priv struct VkInstanceCreateInfo {
+    s_type: u32 = 1, p_next: u64 = 0,
+    flags: u32 = 0, p_application_info: u64 = 0,
+    enabled_layer_count: u32 = 0, pp_enabled_layer_names: u64 = 0,
+    enabled_extension_count: u32 = 0, pp_enabled_extension_names: u64 = 0,
+}
+
+@repr(C)
+priv struct VkDeviceCreateInfo {
+    s_type: u32 = 3, p_next: u64 = 0,
+    flags: u32 = 0, queue_create_info_count: u32 = 0,
+    p_queue_create_infos: u64 = 0, enabled_layer_count: u32 = 0,
+    pp_enabled_layer_names: u64 = 0, enabled_extension_count: u32 = 0,
+    pp_enabled_extension_names: u64 = 0, p_enabled_features: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkCommandPoolCreateInfo {
+    s_type: u32 = 39, p_next: u64 = 0,
+    flags: u32 = 0, queue_family_index: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkCommandBufferAllocateInfo {
+    s_type: u32 = 40, p_next: u64 = 0,
+    command_pool: u64 = 0, level: u32 = 0,
+    command_buffer_count: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkDescriptorSetLayoutCreateInfo {
+    s_type: u32 = 32, p_next: u64 = 0,
+    flags: u32 = 0, binding_count: u32 = 0,
+    p_bindings: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkPipelineLayoutCreateInfo {
+    s_type: u32 = 30, p_next: u64 = 0,
+    flags: u32 = 0, set_layout_count: u32 = 0,
+    p_set_layouts: u64 = 0, push_constant_range_count: u32 = 0,
+    p_push_constant_ranges: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkDescriptorPoolCreateInfo {
+    s_type: u32 = 33, p_next: u64 = 0,
+    flags: u32 = 0, max_sets: u32 = 0,
+    pool_size_count: u32 = 0, p_pool_sizes: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkDescriptorSetAllocateInfo {
+    s_type: u32 = 34, p_next: u64 = 0,
+    descriptor_pool: u64 = 0, descriptor_set_count: u32 = 0,
+    p_set_layouts: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkShaderModuleCreateInfo {
+    s_type: u32 = 16, p_next: u64 = 0,
+    flags: u32 = 0, code_size: u64 = 0,
+    p_code: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkPipelineShaderStageCreateInfo {
+    s_type: u32 = 18, p_next: u64 = 0,
+    flags: u32 = 0, stage: u32 = 0,
+    module: u64 = 0, p_name: u64 = 0,
+    p_specialization_info: u64 = 0,
+}
+
+@repr(C)
+priv struct VkComputePipelineCreateInfo {
+    s_type: u32 = 29, p_next: u64 = 0,
+    flags: u32 = 0, stage: VkPipelineShaderStageCreateInfo = VkPipelineShaderStageCreateInfo {},
+    layout: u64 = 0, base_pipeline_handle: u64 = 0,
+    base_pipeline_index: i32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkFenceCreateInfo {
+    s_type: u32 = 8, p_next: u64 = 0,
+    flags: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkBufferCreateInfo {
+    s_type: u32 = 12, p_next: u64 = 0,
+    flags: u32 = 0, size: u64 = 0,
+    usage: u32 = 0, sharing_mode: u32 = 0,
+    queue_family_index_count: u32 = 0, p_queue_family_indices: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkMemoryAllocateInfo {
+    s_type: u32 = 5, p_next: u64 = 0,
+    allocation_size: u64 = 0, memory_type_index: u32 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkCommandBufferBeginInfo {
+    s_type: u32 = 42, p_next: u64 = 0,
+    flags: u32 = 0, p_inheritance_info: u64 = 0,
+}
+
+@repr(C)
+priv struct VkSubmitInfo {
+    s_type: u32 = 4, p_next: u64 = 0,
+    wait_semaphore_count: u32 = 0, p_wait_semaphores: u64 = 0,
+    p_wait_dst_stage_mask: u64 = 0, command_buffer_count: u32 = 0,
+    p_command_buffers: u64 = 0, signal_semaphore_count: u32 = 0,
+    p_signal_semaphores: u64 = 0,
+}
+
+@repr(C) @derive(Copy)
+priv struct VkMemoryBarrier {
+    s_type: u32 = 46, p_next: u64 = 0,
+    src_access_mask: u32 = 0, dst_access_mask: u32 = 0,
+}

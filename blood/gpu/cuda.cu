@@ -1,13 +1,13 @@
-#include "api.h"
-#include "graph.h"
+// Device code only. Blood loads the fatbinary with the CUDA Driver API.
+#include <stdint.h>
+struct graph_op {
+    uint32_t kind, groups, a,b,c,d,e,f,g,h,i,j,k,l,m,n;
+};
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
 
 // One warp per row. All lanes participate in the reduction, even for
 // matrices narrower than a warp or with a non-multiple-of-32 column count.
-static constexpr unsigned threads = 256;
-static unsigned blocks(unsigned rows) { return (rows + threads / 32 - 1) / (threads / 32); }
-
 __device__ static float warp_sum(float v) {
     for (unsigned delta = 16; delta; delta /= 2)
         v += __shfl_down_sync(0xffffffff, v, delta);
@@ -15,7 +15,7 @@ __device__ static float warp_sum(float v) {
 }
 
 template <class Weight>
-__global__ static void project(const Weight *__restrict__ w, const float *__restrict__ scale,
+__device__ static void project(const Weight *__restrict__ w, const float *__restrict__ scale,
                                const float *__restrict__ x, float *y, unsigned rows, unsigned cols) {
     const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const unsigned lane = threadIdx.x % 32;
@@ -28,7 +28,7 @@ __global__ static void project(const Weight *__restrict__ w, const float *__rest
     if (!lane) y[row] = scale ? sum * scale[row] : sum;
 }
 
-__global__ static void swiglu(const int8_t *__restrict__ w, const float *__restrict__ scale,
+__device__ static void swiglu(const int8_t *__restrict__ w, const float *__restrict__ scale,
                               const float *__restrict__ x, float *hidden, unsigned inner, unsigned cols) {
     const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
     const unsigned lane = threadIdx.x % 32;
@@ -51,7 +51,7 @@ __global__ static void swiglu(const int8_t *__restrict__ w, const float *__restr
 // One warp handles the eight 32-value groups of each GGML K-block.
 // All block sizes and FP16 fields are multiples of two bytes.
 template <unsigned type>
-__global__ static void packed(const uint8_t *__restrict__ w, const float *__restrict__ x,
+__device__ static void packed(const uint8_t *__restrict__ w, const float *__restrict__ x,
                               float *y, unsigned rows, unsigned cols) {
     constexpr unsigned bytes = type == 12 ? 144 : type == 13 ? 176 : 210;
     const unsigned row = (blockIdx.x * blockDim.x + threadIdx.x) / 32;
@@ -87,71 +87,24 @@ __global__ static void packed(const uint8_t *__restrict__ w, const float *__rest
     if (!lane) y[row] = sum;
 }
 
-#define CUDA(call) do { cudaError_t code = (call); if (code != cudaSuccess) \
-    GPU_ERROR("CUDA %s: %s", #call, cudaGetErrorString(code)); } while (0)
 
-struct context { struct cuda_graph *graph; float *scratch; size_t capacity; };
-
-static int create(void **state, char *error) {
-    CUDA(cudaSetDevice(0));
-    *state = calloc(1, sizeof(context));
-    if (!*state) GPU_ERROR("CUDA host memory allocation failed");
-    return 0;
-}
-
-static void destroy(void *state) {
-    context *c = (context *)state;
-    cudaFree(c->scratch);
-    free(c);
-}
-
-static int upload(void *, void **buffer, const void *data, size_t bytes,
-                  const float *scales, size_t scale_bytes, char *error) {
-    if (!*buffer) CUDA(cudaMalloc(buffer, gpu_aligned(bytes) + scale_bytes));
-    CUDA(cudaMemcpy(*buffer, data, bytes, cudaMemcpyHostToDevice));
-    if (scale_bytes)
-        CUDA(cudaMemcpy((char *)*buffer + gpu_aligned(bytes), scales, scale_bytes, cudaMemcpyHostToDevice));
-    return 0;
-}
-
-static void release(void *, void *buffer) { cudaFree(buffer); }
-
-static int run(void *state, void *buffer, const float *input, float *output,
-               unsigned cols, unsigned rows, unsigned inner, unsigned dtype, char *error) {
-    context *c = (context *)state;
-    const size_t count = (size_t)cols + rows + inner;
-    if (c->capacity < count) {
-        CUDA(cudaFree(c->scratch));
-        c->scratch = nullptr;
-        c->capacity = 0;
-        CUDA(cudaMalloc(&c->scratch, count * sizeof(float)));
-        c->capacity = count;
+extern "C" __global__ void graph_11(graph_op p, uint *weights, float *x) {
+    unsigned cols = p.a, rows = p.b, inner = p.c, mode = p.d;
+    float *y = x + cols, *hidden = y + rows;
+    auto w = (const uint8_t *)weights;
+    const unsigned stride = cols * inner;
+    const float *scales = (const float *)(w + ((3u * stride + 3u) & ~3u));
+    switch (mode) {
+        case 0: project((const float *)w, nullptr, x, y, rows, cols); break;
+        case 1: swiglu((const int8_t *)w, scales, x, hidden, inner, cols); break;
+        case 2: project((const int8_t *)w + 2 * stride, scales + 2 * inner, hidden, y, rows, inner); break;
+        case 12: packed<12>(w, x, y, rows, cols); break;
+        case 13: packed<13>(w, x, y, rows, cols); break;
+        case 14: packed<14>(w, x, y, rows, cols); break;
     }
-    float *x = c->scratch, *y = x + cols, *hidden = y + rows;
-    CUDA(cudaMemcpy(x, input, cols * sizeof(float), cudaMemcpyHostToDevice));
-    if (dtype) {
-        const uint8_t *w = (const uint8_t *)buffer;
-        if (dtype == 12) packed<12><<<blocks(rows), threads>>>(w, x, y, rows, cols);
-        if (dtype == 13) packed<13><<<blocks(rows), threads>>>(w, x, y, rows, cols);
-        if (dtype == 14) packed<14><<<blocks(rows), threads>>>(w, x, y, rows, cols);
-    } else if (inner) {
-        const int8_t *w = (const int8_t *)buffer;
-        const size_t stride = (size_t)cols * inner;
-        const float *s = (const float *)(w + gpu_aligned(3 * stride));
-        swiglu<<<blocks(inner), threads>>>(w, s, x, hidden, inner, cols);
-        CUDA(cudaGetLastError());
-        project<<<blocks(rows), threads>>>(w + 2 * stride, s + 2 * inner, hidden, y, rows, inner);
-    } else {
-        project<<<blocks(rows), threads>>>((const float *)buffer, nullptr, x, y, rows, cols);
-    }
-    CUDA(cudaGetLastError());
-    CUDA(cudaMemcpy(output, y, rows * sizeof(float), cudaMemcpyDeviceToHost));
-    return 0;
 }
 
-extern "C" const gpu_api *colibri_gpu_v2(void) {
-    static const gpu_api api = { create, destroy, upload, release, run };
-    return &api;
-}
-
-#include "cuda_graph.inc"
+#include "kernels.inc"
+#define ENTRY(k) extern "C" __global__ void graph_##k(graph_op p, uint *w, float *v) { execute_graph<k>(p,w,v); }
+ENTRY(0) ENTRY(1) ENTRY(2) ENTRY(3) ENTRY(4) ENTRY(5) ENTRY(6) ENTRY(7) ENTRY(8)
+ENTRY(9) ENTRY(10) ENTRY(12) ENTRY(13) ENTRY(14) ENTRY(15) ENTRY(16) ENTRY(17)

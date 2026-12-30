@@ -12,7 +12,7 @@ Depuis le répertoire contenant les deux exécutables, ouvrez le modèle fourni 
   ./colibri-blood-linux-x86_64 cpu
 ```
 
-Le premier argument désigne un dossier Colibri ou un fichier GGUF pris en charge par le moteur. Utilisez `""` pour ouvrir la fenêtre sans modèle. Le deuxième argument désigne l’exécutable du moteur. Le troisième, facultatif, accepte `cpu`, `cuda` ou `vulkan`. La valeur par défaut est `cpu`. Les accélérateurs nécessitent les bibliothèques et pilotes correspondants du moteur.
+Le premier argument désigne un dossier Colibri ou un fichier GGUF pris en charge par le moteur. Utilisez `""` pour ouvrir la fenêtre sans modèle. Le deuxième argument désigne l’exécutable du moteur. Le troisième, facultatif, accepte `cpu`, `cuda` ou `vulkan`. La valeur par défaut est `cpu`. Les accélérateurs nécessitent le pilote système et les programmes du moteur (`colibri-cuda.fatbin` ou le dossier `colibri-vulkan/`).
 
 ## Discuter
 

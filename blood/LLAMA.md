@@ -2,9 +2,13 @@
 
 `llama-blood` est une première réimplémentation en Blood d’un sous-ensemble des outils de [llama.cpp](https://github.com/ggml-org/llama.cpp). Son [point d’entrée](llama_main.blood) et son [analyseur d’options](llama.blood) compilent dans un exécutable autonome. Il partage avec Colibri le lecteur GGUF, les tokenizers, le moteur d’inférence, l’échantillonnage et les pilotes facultatifs. Il n’exécute aucun binaire externe et ne dépend ni de libllama ni de libggml.
 
+En version 0.4, la [gestion des tampons](driver.blood), les transferts, la préparation des graphes et leur exécution passent par Blood. Les programmes sur la carte sont compilés à partir de CUDA C++ et GLSL. Pour Qwen2.5 dense, le plan choisit un calcul qui ajoute les biais Q, K et V avant la rotation des positions et l’écriture du cache. Les modèles incompatibles avec le graphe passent aux projections séparées en mode automatique.
+
+[Comparaison avec llama.cpp sur trois Qwen en CUDA et Vulkan](LLAMA-BENCHMARKS.md)
+
 ## Essai sous Linux
 
-Depuis la racine du dépôt, avec Blood 0.0.26 et Clang, utilise `./build-blood.sh llama` pour le CPU. Pour ajouter les deux pilotes, utilise les commandes suivantes.
+Depuis la racine du dépôt, avec Blood 0.0.26 et Clang, utilise `./build-blood.sh llama` pour le CPU. Pour compiler les programmes des deux GPU, utilise les commandes suivantes.
 
 ```sh
 ./build-blood.sh llama cuda vulkan
@@ -20,6 +24,17 @@ m=/chemin/tinyllama-1.1b-chat-v1.0.Q4_K_M.gguf
 Le prompt brut est le comportement par défaut. `-cnv` ouvre un dialogue interactif. Avec `-cnv -p "question"`, le programme répond une fois. Le tokenizer ajoute le BOS quand la configuration GGUF le demande. La détokenisation imprime une chaîne JSON, retire le BOS initial, l’EOS et l’espace de préfixe SentencePiece. Le modèle détermine les identifiants utilisés dans l’exemple.
 
 Le décodage est glouton par défaut. Avec `--temp` positif, le [sampler Blood](sampler.blood) retient les `--top-k` meilleurs logits (40 par défaut, de 1 à 1 024), applique la température puis la coupure de probabilité cumulée `--top-p`. La graine initialise une suite Park-Miller locale. Elle ne garantit pas les mêmes tirages que le générateur de llama.cpp. Les graphes GPU renvoient les logits au sampler Blood uniquement si nécessaire.
+
+## Mesurer un modèle en Blood
+
+La commande `--bench` exécute une passe de chauffe, puis cinq mesures par défaut. Elle conserve les poids chargés, remet le contexte à zéro entre les passes et compare tous les identifiants à la passe de chauffe. Un changement de sortie interrompt le test. Le mode glouton poursuit la génération pendant exactement `-n` tokens, en écartant les marqueurs de fin. Fournis un texte avec `-p` ou un tableau JSON déjà tokenisé avec `--prompt-ids`. Les identifiants dépendent du modèle.
+
+```sh
+./llama-blood -m "$m" --bench -p "Once upon a time" -n 128 -r 6 --backend cuda --graph on
+./llama-blood -m "$m" --bench -p "Once upon a time" -n 128 -r 6 --backend vulkan --graph on
+```
+
+Chaque ligne JSON indique le moteur, le graphe actif, la taille du lot, les tokens produits et les durées. `prompt_ms` mesure le temps jusqu’au premier token à partir d’une entrée déjà tokenisée. `predicted_per_second` mesure les tokens suivants par seconde. Le chargement, la chauffe et l’impression du JSON sont exclus. Ajoute `--batch 1` pour désactiver la prédiction de suites déjà vues et le traitement de quatre tokens à la fois.
 
 ## Serveur local
 
@@ -37,6 +52,8 @@ curl -s -H 'Content-Type: application/json' http://127.0.0.1:8080/detokenize \
 curl -s -H 'Content-Type: application/json' http://127.0.0.1:8080/completion \
   -d '{"prompt":"Once upon a time","n_predict":24,"temperature":0}'
 ```
+
+La route `/completion` accepte aussi un tableau d’identifiants dans `prompt` sans ajouter de BOS. `return_tokens: true` renvoie les identifiants de sortie. Le champ `timings` reprend les durées de la commande de mesure. Pour les tests de longueur fixe, `ignore_eos: true` écarte les marqueurs de fin du GGUF avant de choisir le token suivant.
 
 Les deux exécutables proposent également [les routes OpenAI locales](README.md#api-locale). Chaque requête repart d’un contexte vide. Le serveur traite une requête à la fois sur la boucle locale, sans streaming HTTP.
 

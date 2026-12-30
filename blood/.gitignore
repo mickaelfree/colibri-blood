@@ -13,3 +13,5 @@
 /libcolibri_*.so
 __pycache__/
 /llama-blood
+/colibri-cuda.fatbin
+/colibri-vulkan/

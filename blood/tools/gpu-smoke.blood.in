@@ -111,7 +111,7 @@ priv fn smoke_large(device: u64) needs { Gpu } fails { Problem } {
 }
 
 priv fn smoke(backend: str, large: bool)
-    needs { std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem } {
+    needs { std.sys.Fs, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem } {
     let device = gpu_open(backend)?
     defer gpu_close(device)
     smoke_dense(device)?
@@ -124,17 +124,19 @@ priv fn smoke(backend: str, large: bool)
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } {
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
     let args = std.os.args()
     if args.len() != 2 { return 2 }
-    provide { Gpu, std.tasks.PoolTasks } {
-        try {
-            smoke(args[0], args[1] == "1")?
-            0
-        } catch {
-            Problem { message } => {
-                std.sys.Stdio.eprintln("GPU smoke test failed: $message")
-                1
+    provide { std.Unsafe } {
+        provide { Gpu, std.tasks.PoolTasks } {
+            try {
+                smoke(args[0], args[1] == "1")?
+                0
+            } catch {
+                Problem { message } => {
+                    std.sys.Stdio.eprintln("GPU smoke test failed: $message")
+                    1
+                }
             }
         }
     }

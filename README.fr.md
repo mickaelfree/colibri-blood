@@ -1,6 +1,6 @@
 # Colibri Blood
 
-Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.3 ajoute un exécutable [llama-blood](blood/LLAMA.md), l’échantillonnage sur GGUF et les graphes de calcul sur GPU pour Qwen3, Qwen3.5 et Llama denses. Les calculs CUDA et Vulkan utilisent des modules natifs facultatifs. Consulte les [modèles pris en charge](blood/README.md), les [mesures comparatives avec le C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
+Ce fork de [JustVugg/colibri](https://github.com/JustVugg/colibri) ajoute un moteur d’inférence local et une application GTK 4 écrits en **Blood**. La version 0.4 pilote CUDA et Vulkan directement en Blood, accélère Qwen2.5 dense et ajoute une commande de mesure à [llama-blood](blood/LLAMA.md). Les kernels GPU utilisent CUDA C++ et GLSL. Consulte les [résultats face à llama.cpp](blood/LLAMA-BENCHMARKS.md), les [modèles pris en charge](blood/README.md), les [mesures précédentes face à Colibri C](blood/BENCHMARKS.md) et le [guide du bureau](blood-desktop/README.md).
 
 Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet exemple inclut GTK 4, CUDA et Vulkan.
 
@@ -8,6 +8,7 @@ Sous Linux avec Blood 0.0.26 et Clang, choisis les composants à compiler. Cet e
 ./build-blood.sh cuda vulkan desktop llama
 ./dist-blood/colibri-gui
 ./dist-blood/colibri-blood chat /chemin/modele.gguf --backend cuda --stats
+./dist-blood/llama-blood -m /chemin/modele.gguf --bench -p "La capitale de la France est" -n 128 -r 6 --backend vulkan
 ```
 
 ![Colibri Blood avec un modèle GGUF local](blood-desktop/conversation.png)

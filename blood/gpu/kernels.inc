@@ -65,7 +65,7 @@ FN float sigmoidG(float x) { return 1.0f / (1.0f + EXP(-x)); }
 
 #ifdef __CUDACC__
 template <int K>
-__global__ void execute_graph(graph_op p, uint *__restrict__ w, float *__restrict__ v) {
+__device__ __forceinline__ void execute_graph(graph_op p, uint *__restrict__ w, float *__restrict__ v) {
     __shared__ float sh[K==5 ? 4100 : (K==9 || K==10) ? 256 : 4];
     uint tid=threadIdx.x, group=blockIdx.x;
     uint warp=tid>>5u, lane=tid&31u;
@@ -258,24 +258,40 @@ void main() {
         uint step=(p.l==1u ? 2u : 1u)*width;
         uint start=off+p.a+(key ? p.d*step+head*width : head*step);
         uint end=key ? p.c+2u*pos*kd+head*width : off+p.b+head*width;
-        uint scale=key ? p.i : p.h;
-        float norm=0.0f;
-        for (uint j=tid;j<width;j+=128u) norm=MUL(v[start+j],v[start+j],norm);
-        BLOCK_SUM(norm)
-        float r=scale==0u ? 1.0f : RSQ(norm/float(width)+BITS(p.k));
+        bool biased=p.l==3u;
+        uint param=key ? p.i : p.h;
+        uint bias=param+head*width;
+        uint scale=biased ? 0u : param;
+        float r=1.0f;
+        if (scale!=0u) {
+            float norm=0.0f;
+            for (uint j=tid;j<width;j+=128u) norm=MUL(v[start+j],v[start+j],norm);
+            BLOCK_SUM(norm)
+            r=RSQ(norm/float(width)+BITS(p.k));
+        }
         uint halfw=p.g/2u;
         if (tid<halfw) {
             uint lo=p.l==2u ? 2u*tid : tid;
             uint hi=p.l==2u ? lo+1u : lo+halfw;
             float a=v[start+lo]*r*(scale==0u ? 1.0f : BITS(w[scale+lo]));
             float b=v[start+hi]*r*(scale==0u ? 1.0f : BITS(w[scale+hi]));
+            if (biased) {
+                a+=BITS(w[bias+lo]);
+                b+=BITS(w[bias+hi]);
+            }
             float angle=float(pos)*PWR(BITS(p.j),-float(tid)/float(halfw));
             float sn=SN(angle), cs=CS(angle);
             v[end+lo]=a*cs-b*sn;
             v[end+hi]=a*sn+b*cs;
         }
-        for (uint j=p.g+tid;j<width;j+=128u) v[end+j]=v[start+j]*r*(scale==0u ? 1.0f : BITS(w[scale+j]));
-        if (key) for (uint j=tid;j<width;j+=128u) v[end+kd+j]=v[start+kd+j];
+        for (uint j=p.g+tid;j<width;j+=128u) {
+            float x=v[start+j]*r*(scale==0u ? 1.0f : BITS(w[scale+j]));
+            v[end+j]=biased ? x+BITS(w[bias+j]) : x;
+        }
+        if (key) for (uint j=tid;j<width;j+=128u) {
+            float x=v[start+kd+j];
+            v[end+kd+j]=biased ? x+BITS(w[p.k+head*width+j]) : x;
+        }
         return;
     }
     if (K==5) {

@@ -1,5 +1,7 @@
 namespace colibri.llama
 
 pub fn main() -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Clock, std.sys.Env } {
-    provide { colibri.Gpu, std.tasks.PoolTasks } { colibri.llama_cli() }
+    provide { std.Unsafe } {
+        provide { colibri.Gpu, std.tasks.PoolTasks } { colibri.llama_cli() }
+    }
 }

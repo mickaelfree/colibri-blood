@@ -1,10 +1,10 @@
-# Colibri Blood 0.3
+# Colibri Blood 0.4
 
 Le moteur s’exécute en local. [Blood 0.0.26](https://github.com/anomalyco/blood/releases/tag/v0.0.26) gère les formats de fichiers, la tokenisation, l’attention, le routage, la récurrence, les caches, la génération, le serveur local et le dialogue avec GTK 4. Le binaire fonctionne hors ligne avec des poids locaux. Le CPU utilise les primitives SIMD et un groupe de tâches Blood. Aucun appel au moteur Colibri C, à llama.cpp ou à Python pendant l’inférence.
 
-Le chargement dynamique Linux passe par [loader.c](gpu/loader.c). Les projections sur carte graphique utilisent les kernels [CUDA C++](gpu/cuda.cu) ou [GLSL](gpu/kernel.comp) avec une liaison [Vulkan en C](gpu/vulkan.c). GTK 4 est lié directement par FFI. Les sources du projet initial restent disponibles dans le fork.
+Le [pilote commun](driver.blood) gère les allocations et les transferts. Les modules [CUDA](cuda.blood) et [Vulkan](vulkan.blood) enregistrent et rejouent les graphes en appelant directement les pilotes système par FFI. Seul le code destiné à la carte utilise encore [CUDA C++](gpu/cuda.cu) ou [GLSL](gpu/graph.comp), avec des [opérations communes](gpu/kernels.inc). GTK 4 est lié directement par FFI. Les sources du projet initial restent disponibles dans le fork.
 
-[Llama Blood](LLAMA.md) · [Interface graphique](../blood-desktop/README.md) · [Mesures CPU, CUDA et Vulkan](BENCHMARKS.md) · [Colibri de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
+[Llama Blood](LLAMA.md) · [Interface graphique](../blood-desktop/README.md) · [Mesures face à llama.cpp](LLAMA-BENCHMARKS.md) · [Mesures face à Colibri C en 0.3](BENCHMARKS.md) · [Colibri de référence](https://github.com/JustVugg/colibri/tree/250de8cee0a18a2fb5c4fb6ce5cf5a0d8532b5ca)
 
 ## Démarrer sous Linux
 
@@ -23,16 +23,16 @@ cd dist-blood
 ```
 
 - CUDA nécessite `nvcc`. La cible par défaut est `sm_75`. Pour une autre carte, règle `CUDA_ARCH` lors de la compilation.
-- Vulkan nécessite les en-têtes et le chargeur Vulkan, `glslc` et un pilote de calcul. Le shader est intégré à la bibliothèque.
+- Vulkan nécessite `glslc` pour compiler les shaders, puis le chargeur Vulkan et un pilote de calcul à l’exécution.
 - Le bureau nécessite les bibliothèques de développement GTK 4 et GLib. Utilise `./build-blood.sh desktop` pour le bureau avec CPU seul.
-- Conserve les fichiers `libcolibri_cuda.so` et `libcolibri_vulkan.so` à côté du moteur si tu utilises ces périphériques. Un périphérique demandé indisponible produit une erreur. La valeur par défaut est `cpu`.
+- Conserve `colibri-cuda.fatbin` pour CUDA et le dossier `colibri-vulkan/` pour Vulkan à côté du moteur. Les deux exécutables utilisent les mêmes fichiers. Un périphérique demandé indisponible produit une erreur. La valeur par défaut est `cpu`.
 
 ## Modèles et formats
 
 | Conteneur et architecture | Vérification effectuée |
 | --- | --- |
 | Répertoire OLMoE int8 au format fusionné de Colibri | OLMoE-1B-7B-0125-Instruct complet sur CPU, CUDA et Vulkan |
-| GGUF `qwen3`, `qwen35` | Qwen3 0,6B et Qwen3.5 0,8B Q4_K_M sur les trois moteurs, y compris les couches Gated DeltaNet de Qwen3.5 |
+| GGUF `qwen2`, `qwen3`, `qwen35` | Qwen2.5 1,5B Instruct sur les deux GPU, Qwen3 0,6B et Qwen3.5 0,8B Q4_K_M sur les trois moteurs, y compris les couches Gated DeltaNet de Qwen3.5 |
 | GGUF `llama` dense | TinyLlama 1.1B Chat Q4_K_M et Stories15M en Q4_0 et Q8_0 sur CPU, CUDA et Vulkan |
 | GGUF `gemma3`, `mistral3`, `qwen2` | Gemma 3 4B IT, Ministral 3B Instruct 2512 et Qwen2.5 7B Instruct 1M Q4_K_M en CUDA et Vulkan |
 | GGUF `llama`, `olmoe`, `qwen3moe`, `qwen35moe` | Modèles synthétiques répartis sur deux fichiers avec un calcul de référence NumPy. Le test Qwen3.5 MoE couvre l’attention complète et l’expert partagé. La variante Llama couvre le routage de type Mixtral. |
@@ -96,7 +96,7 @@ Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `
 
 Pour OLMoE int8, les poids des experts et les lignes d’embedding sont lus via des fichiers mappés. Le système gère les pages en RAM. `--cache 4` réserve jusqu’à quatre emplacements par couche pour les échelles et les experts sur GPU, soit environ 385 Mio de poids d’experts sur la carte pour le modèle 0125. Les projections denses et le cache KV sont comptés séparément. Le compteur de cache mesure les emplacements du moteur, sans mesurer les lectures physiques sur disque.
 
-Avec `--backend cuda` ou `--backend vulkan`, le moteur essaie automatiquement de charger les Qwen3, Qwen3.5 et Llama denses dans un graphe résident. [Blood](graph.blood) vérifie les formes, choisit les opérations et fusionne les projections contiguës. Les [kernels communs](gpu/kernels.inc) traitent les blocs Q4_K, Q5_K et Q6_K en gardant leurs codes quantifiés. Les autres formats acceptés sont convertis en F32 sur ce chemin. Le cache KV, la convolution et les états de DeltaNet restent sur la carte. Pour le décodage glouton, seuls les identifiants prédits reviennent au processeur.
+Avec `--backend cuda` ou `--backend vulkan`, le moteur essaie automatiquement de charger les Qwen2, Qwen3, Qwen3.5 et Llama denses dans un graphe résident. [Blood](graph.blood) vérifie les formes, choisit les opérations et fusionne les projections contiguës. Les [kernels communs](gpu/kernels.inc) traitent les blocs Q4_K, Q5_K et Q6_K en gardant leurs codes quantifiés. Les autres formats acceptés sont convertis en F32 sur ce chemin. Le cache KV, la convolution et les états de DeltaNet restent sur la carte. Pour le décodage glouton, seuls les identifiants prédits reviennent au processeur.
 
 - `--graph on` exige le graphe. `--graph off` force les projections séparées. `--graph auto` utilise ces projections quand la géométrie, le pilote ou la mémoire empêchent le chargement. `--stats` indique le chemin choisi.
 - `--batch 4` traite le prompt par groupes de quatre et recherche des suites déjà vues. Le modèle vérifie les propositions et garde uniquement le préfixe confirmé. `--batch 1` désactive ces deux optimisations. L’échantillonnage utilise le mode unitaire.
@@ -116,12 +116,15 @@ blood load .
 blood check
 blood lint
 blood test --release --engine native
-blood build -o colibri-blood
+blood build colibri.main -o colibri-blood
+blood build colibri.llama.main -o llama-blood
 python3 tools/gguf_parity.py ./colibri-blood
 make -C gpu
 GPU_SMOKE_LARGE=1 tools/gpu-smoke.sh
 python3 tools/gguf_parity.py ./colibri-blood --devices cpu cuda vulkan
 python3 tools/server_smoke.py ./colibri-blood /chemin/modele.gguf
+python3 tools/bench_smoke.py ./llama-blood "$Q25" tools/refs/qwen2.5-1.5b-instruct-q4_k_m.json
+python3 tools/graph_smoke.py ./colibri-blood "$Q25" qwen2.5-1.5b-instruct-q4_k_m
 python3 tools/graph_smoke.py ./colibri-blood "$Q3" qwen3-0.6b-q4_k_m
 python3 tools/graph_smoke.py ./colibri-blood "$Q35" qwen3.5-0.8b-q4_k_m
 ```

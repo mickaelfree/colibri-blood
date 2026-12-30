@@ -1,6 +1,6 @@
 namespace colibri
 
-// Blood owns the model plan. The optional GPU extension records its commands
+// Blood builds the model plan and records the backend commands
 // for single tokens and batches, with or without the vocabulary projection.
 priv struct Upload { name: str, offset: u64, dtype: u64 }
 priv struct Program {
@@ -27,10 +27,6 @@ priv fn emit(mut plan: Program, kind: u64, groups: u64, args: [u64]) fails { Pro
     }
 }
 
-priv fn block_words(dtype: u64) -> u64 {
-    match dtype { 12 => 48, 13 => 56, 14 => 64, _ => 0 }
-}
-
 priv fn parameter(mut plan: Program, g: GgFile, name: str, dims: [u64]) -> u64 fails { Problem } {
     let t = gg_tensor(g, name, dims)?
     let at = (plan.weights + 63) / 64 * 64
@@ -49,7 +45,8 @@ priv fn parameter(mut plan: Program, g: GgFile, name: str, dims: [u64]) -> u64 f
 
 priv fn projection(mut plan: Program, g: GgFile, name: str, x: u64, y: u64, cols: u64, rows: u64)
     fails { Problem } {
-    if g.entries.contains("$name.bias") { fail Problem { message: "bias on $name requires separate projections" } }
+    let biased = g.arch == "qwen2" && (name.ends_with(".attn_q") || name.ends_with(".attn_k") || name.ends_with(".attn_v"))
+    if !biased && g.entries.contains("$name.bias") { fail Problem { message: "bias on $name requires separate projections" } }
     let at = parameter(mut plan, g, "$name.weight", [cols, rows])?
     let dtype = plan.uploads[plan.uploads.len()-1].dtype
     let kind = if block_words(dtype) == 0 { 1 } else { dtype }
@@ -74,13 +71,14 @@ priv fn make_program(state: Transformer, c: Config) -> Program fails { Problem }
     let g = state.file
     let hybrid = c.arch == "qwen35"
     let llama = c.arch == "llama"
+    let qwen2 = c.arch == "qwen2"
     let d = c.dim
     let w = state.width
     let kv = state.kv_heads
     let qd = w * c.heads
     let kd = w * kv
     let eps = c.eps.to_bits().to_u64()
-    if (c.arch != "qwen3" && !hybrid && !llama) || c.experts != 0 || state.window != 0 ||
+    if (c.arch != "qwen3" && !qwen2 && !hybrid && !llama) || c.experts != 0 || state.window != 0 ||
        state.style != "none" || !state.freqs.is_empty() || w > 256 || w % 16 != 0 ||
        c.limit > 4096 || c.dim % 32 != 0 || c.inner % 128 != 0 {
         fail Problem { message: "model requires the general GPU path" }
@@ -137,16 +135,25 @@ priv fn make_program(state: Transformer, c: Config) -> Program fails { Problem }
             projection(mut plan, g, "$p.attn_q", norm, bundle, d, q_full)?
             projection(mut plan, g, "$p.attn_k", norm, bundle + q_full, d, kd)?
             projection(mut plan, g, "$p.attn_v", norm, bundle + q_full + kd, d, kd)?
-            let qnorm: u64 = 0
-            let knorm: u64 = 0
-            if !llama || g.entries.contains("$p.attn_q_norm.weight") || g.entries.contains("$p.attn_k_norm.weight") {
-                qnorm = parameter(mut plan, g, "$p.attn_q_norm.weight", [w])?
-                knorm = parameter(mut plan, g, "$p.attn_k_norm.weight", [w])?
+            // The attention kernel consumes either Q/K scales and epsilon
+            // or Q/K/V biases. A model needing both uses separate projections.
+            let qparam: u64 = 0
+            let kparam: u64 = 0
+            let extra = eps
+            let normalized = g.entries.contains("$p.attn_q_norm.weight") || g.entries.contains("$p.attn_k_norm.weight")
+            if qwen2 {
+                if normalized { fail Problem { message: "Qwen2 with Q/K normalization requires separate projections" } }
+                qparam = parameter(mut plan, g, "$p.attn_q.bias", [qd])?
+                kparam = parameter(mut plan, g, "$p.attn_k.bias", [kd])?
+                extra = parameter(mut plan, g, "$p.attn_v.bias", [kd])?
+            } else if !llama || normalized {
+                qparam = parameter(mut plan, g, "$p.attn_q_norm.weight", [w])?
+                kparam = parameter(mut plan, g, "$p.attn_k_norm.weight", [w])?
             }
             let past = reserve(mut plan, 2 * kd * c.limit)
-            let layout: u64 = if hybrid { 1 } else if llama { 2 } else { 0 }
+            let layout: u64 = if hybrid { 1 } else if llama { 2 } else if qwen2 { 3 } else { 0 }
             emit(mut plan, 4, c.heads + kv, [bundle, query, past, c.heads, kv, w, state.rotated,
-                qnorm, knorm, c.theta.to_bits().to_u64(), eps, layout])?
+                qparam, kparam, c.theta.to_bits().to_u64(), extra, layout])?
             let mask = if hybrid { bundle } else { 0 }
             emit(mut plan, 5, c.heads, [query, past, context, c.heads, kv, w, mask])?
             projection(mut plan, g, "$p.attn_output", context, residual, qd, d)?
@@ -173,12 +180,13 @@ priv fn make_program(state: Transformer, c: Config) -> Program fails { Problem }
     move plan
 }
 
-priv fn upload_program(state: Transformer, c: Config, files: [std.ReadMap], device: u64) needs { Gpu }
+priv fn upload_program(state: Transformer, c: Config, files: [std.ReadMap], device: u64) needs { Gpu, std.sys.Fs }
     fails { Problem } {
     let plan = make_program(state, c)?
-    let error = std.bytes.Bytes.zeroed(256)
-    errdefer Gpu.clear(device)
-    if Gpu.begin(device, plan.weights, plan.scratch, c.dim, mut error) != 0 { fail gpu_error(error) }
+    let d = std.hot.box_take<Device>(device)
+    defer std.hot.box_put(device, move d)
+    errdefer clear_graph(mut d)
+    begin_graph(mut d, plan.weights, plan.scratch, c.dim)?
     for u in plan.uploads {
         let .Some(t) = state.file.entries.get_view(u.name) else { fail Problem { message: "unmapped GPU tensor" } }
         let raw = mapped(files, t.file, t.offset, t.size)?
@@ -192,23 +200,20 @@ priv fn upload_program(state: Transformer, c: Config, files: [std.ReadMap], devi
                 let start = gg_bytes(u.dtype, at)?
                 let end = start + gg_bytes(u.dtype, n)?
                 let floats = gg_decode(raw[start..end], u.dtype, n)?
-                let bytes = std.bytes.Bytes.with_capacity(n*4)
-                for value in floats { bytes.push_u32_le(value.to_bits()) }
-                if Gpu.put(device, u.offset+at, 0, bytes, mut error) != 0 { fail gpu_error(error) }
+                send_data(d,d.weights,(u.offset+at)*4,[],floats)?
                 at += n
             }
         } else {
-            if Gpu.put(device, u.offset, u.dtype, raw, mut error) != 0 { fail gpu_error(error) }
+            put_weight(d,u.offset,u.dtype,raw)?
         }
     }
-    if Gpu.record(device, plan.commands, plan.body, mut error) != 0 { fail gpu_error(error) }
+    record_graph(mut d,plan.commands,plan.body)?
 }
 
 priv fn gpu_predict(device: u64, x: [f32], pos: u64, predict: bool, vocab: u64) -> u64
     needs { Gpu } fails { Problem } {
     let answer: [u32; 1] = [0]
-    let error = std.bytes.Bytes.zeroed(256)
-    if Gpu.step(device, x, pos, if predict { 1 } else { 0 }, mut answer, mut error) != 0 { fail gpu_error(error) }
+    gpu_step(device,x,pos,predict,mut answer)?
     if answer[0].to_u64() >= vocab { fail Problem { message: "invalid GPU token or non-finite logits" } }
     answer[0].to_u64()
 }

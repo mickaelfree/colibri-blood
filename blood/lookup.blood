@@ -52,14 +52,15 @@ priv fn gpu_four(m: Model, files: [std.ReadMap], ids: [u64], predict: bool) -> V
         x.append_copy(gg_decode(row, t.dtype, c.dim)?)
     }
     let answers: [u32; 4] = [0,0,0,0]
-    let error = std.bytes.Bytes.zeroed(256)
-    if Gpu.step(m.device, x, m.position, if predict { 1 } else { 0 }, mut answers, mut error) != 0 {
-        fail gpu_error(error)
-    }
+    gpu_step(m.device,x,m.position,predict,mut answers)?
     let result: Vec<u64> = []
     for id in answers {
         if id.to_u64() >= c.vocab { fail Problem { message: "invalid token in GPU batch" } }
-        result.push(id.to_u64())
+        let token = id.to_u64()
+        if predict && m.gg[0].sampling.ignore_eos {
+            token = filtered_token(m.device, c.vocab, result.len(), token, m.gg[0].markers)?
+        }
+        result.push(token)
     }
     move result
 }

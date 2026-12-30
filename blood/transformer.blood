@@ -4,7 +4,7 @@ namespace colibri
 // row, normalization vectors and the active experts are needed at each step.
 priv struct History { k: Vec<f32>, v: Vec<f32> }
 priv struct Transformer {
-    graph: bool = false, sampling: Sampling = Sampling {},
+    graph: bool = false, markers: Vec<u64> = [], sampling: Sampling = Sampling {},
     file: GgFile, kv: Vec<History>, width: u64, kv_heads: u64, window: u64,
     local_theta: f32, factor: f32, original: u64, style: str, interleaved: bool,
     head: str, temperature: f32, freqs: Vec<f32>, rotated: u64, budget: u64
@@ -96,7 +96,7 @@ priv fn gg_model(move g: GgFile, files: [std.ReadMap], c: Config, device: u64, g
             if f <= 0.0 || !f.is_finite() { fail Problem { message: "invalid RoPE frequency" } }
         }
     }
-    let plan = Transformer { width, rotated, kv_heads, window, local_theta, factor, original, temperature,
+    let plan = Transformer { markers: end_markers(g, c), width, rotated, kv_heads, window, local_theta, factor, original, temperature,
         style: style.clone(), interleaved: a == "llama" || a == "mistral3", head: head.clone(),
         kv: Vec.filled(c.layers, History { k: [], v: [] }), freqs: move freqs, file: move g,
         budget: gpu_mib * 1048576 }
@@ -275,10 +275,14 @@ priv fn gg_step(mut state: Transformer, files: [std.ReadMap], c: Config, device:
     let x = gg_decode(mapped(files, t.file, at, stride)?, t.dtype, d)?
     if state.graph {
         let best = gpu_predict(device, x, pos, predict, c.vocab)?
-        if !predict || greedy(state.sampling) { return best }
+        if !predict { return best }
+        if greedy(state.sampling) {
+            if state.sampling.ignore_eos { return filtered_token(device, c.vocab, 0, best, state.markers)? }
+            return best
+        }
         let logits = Vec.filled<f32>(c.vocab, 0.0)
-        let error = std.bytes.Bytes.zeroed(256)
-        if Gpu.logits(device, mut logits, mut error) != 0 { fail gpu_error(error) }
+        gpu_logits(device, 0, mut logits)?
+        if state.sampling.ignore_eos { mask_end(mut logits, state.markers)? }
         return sample(mut state.sampling, logits)?
     }
     let gemma = c.arch == "gemma3"
@@ -345,5 +349,6 @@ priv fn gg_step(mut state: Transformer, files: [std.ReadMap], c: Config, device:
     if !predict { return 0 }
     let norm = rms(x, vector(g, files, "output_norm.weight", d)?, c.eps)
     let scores = gg_project(g, files, state.head, norm, c.vocab, 0, 0, device, c.layers*16, budget)?
+    if state.sampling.ignore_eos { mask_end(mut scores, state.markers)? }
     sample(mut state.sampling, scores)?
 }

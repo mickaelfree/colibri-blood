@@ -1,0 +1,204 @@
+namespace colibri
+
+priv struct CuApi {
+    cuInit: u64 = 0, cuDeviceGet: u64 = 0, cuDevicePrimaryCtxRetain: u64 = 0,
+    cuDevicePrimaryCtxRelease_v2: u64 = 0, cuCtxSetCurrent: u64 = 0, cuModuleLoad: u64 = 0,
+    cuModuleGetFunction: u64 = 0, cuModuleUnload: u64 = 0, cuStreamCreate: u64 = 0,
+    cuStreamSynchronize: u64 = 0, cuStreamDestroy_v2: u64 = 0, cuMemGetInfo_v2: u64 = 0,
+    cuMemAlloc_v2: u64 = 0, cuMemFree_v2: u64 = 0, cuMemHostAlloc: u64 = 0,
+    cuMemFreeHost: u64 = 0, cuMemcpyHtoD_v2: u64 = 0, cuMemcpyDtoH_v2: u64 = 0,
+    cuMemcpyHtoDAsync_v2: u64 = 0, cuMemcpyDtoHAsync_v2: u64 = 0, cuLaunchKernel: u64 = 0,
+    cuStreamBeginCapture_v2: u64 = 0, cuStreamEndCapture: u64 = 0, cuGraphInstantiateWithFlags: u64 = 0,
+    cuGraphUpload: u64 = 0, cuGraphLaunch: u64 = 0, cuGraphDestroy: u64 = 0,
+    cuGraphExecDestroy: u64 = 0,
+}
+
+priv fn cuda_api(lib: u64) -> CuApi needs { Gpu } fails { Problem } {
+    CuApi {
+        cuInit: load_entry(lib,c"cuInit")?,
+        cuDeviceGet: load_entry(lib,c"cuDeviceGet")?,
+        cuDevicePrimaryCtxRetain: load_entry(lib,c"cuDevicePrimaryCtxRetain")?,
+        cuDevicePrimaryCtxRelease_v2: load_entry(lib,c"cuDevicePrimaryCtxRelease_v2")?,
+        cuCtxSetCurrent: load_entry(lib,c"cuCtxSetCurrent")?,
+        cuModuleLoad: load_entry(lib,c"cuModuleLoad")?,
+        cuModuleGetFunction: load_entry(lib,c"cuModuleGetFunction")?,
+        cuModuleUnload: load_entry(lib,c"cuModuleUnload")?,
+        cuStreamCreate: load_entry(lib,c"cuStreamCreate")?,
+        cuStreamSynchronize: load_entry(lib,c"cuStreamSynchronize")?,
+        cuStreamDestroy_v2: load_entry(lib,c"cuStreamDestroy_v2")?,
+        cuMemGetInfo_v2: load_entry(lib,c"cuMemGetInfo_v2")?,
+        cuMemAlloc_v2: load_entry(lib,c"cuMemAlloc_v2")?,
+        cuMemFree_v2: load_entry(lib,c"cuMemFree_v2")?,
+        cuMemHostAlloc: load_entry(lib,c"cuMemHostAlloc")?,
+        cuMemFreeHost: load_entry(lib,c"cuMemFreeHost")?,
+        cuMemcpyHtoD_v2: load_entry(lib,c"cuMemcpyHtoD_v2")?,
+        cuMemcpyDtoH_v2: load_entry(lib,c"cuMemcpyDtoH_v2")?,
+        cuMemcpyHtoDAsync_v2: load_entry(lib,c"cuMemcpyHtoDAsync_v2")?,
+        cuMemcpyDtoHAsync_v2: load_entry(lib,c"cuMemcpyDtoHAsync_v2")?,
+        cuLaunchKernel: load_entry(lib,c"cuLaunchKernel")?,
+        cuStreamBeginCapture_v2: load_entry(lib,c"cuStreamBeginCapture_v2")?,
+        cuStreamEndCapture: load_entry(lib,c"cuStreamEndCapture")?,
+        cuGraphInstantiateWithFlags: load_entry(lib,c"cuGraphInstantiateWithFlags")?,
+        cuGraphUpload: load_entry(lib,c"cuGraphUpload")?,
+        cuGraphLaunch: load_entry(lib,c"cuGraphLaunch")?,
+        cuGraphDestroy: load_entry(lib,c"cuGraphDestroy")?,
+        cuGraphExecDestroy: load_entry(lib,c"cuGraphExecDestroy")?,
+    }
+}
+
+priv struct Cuda {
+    api: CuApi = CuApi {}, index: i32 = 0, ctx: u64 = 0, module: u64 = 0, stream: u64 = 0,
+    host: u64 = 0, functions: Vec<u64> = [], graphs: Vec<u64> = []
+}
+
+priv fn cu_open(mut d: Device, dir: str) needs { Gpu } fails { Problem } {
+    let a = cuda_api(d.lib)?
+    d.cu.api = a.clone()
+    check_driver(Gpu.init(a.cuInit,0),"cuInit")?
+    check_driver(Gpu.device(a.cuDeviceGet,mut d.cu.index,0),"cuDeviceGet")?
+    check_driver(Gpu.retain(a.cuDevicePrimaryCtxRetain,mut d.cu.ctx,d.cu.index),"cuDevicePrimaryCtxRetain")?
+    check_driver(Gpu.single(a.cuCtxSetCurrent,d.cu.ctx),"cuCtxSetCurrent")?
+    provide { std.mem.Arena } {
+        let path = std.ffi.CStr.from_str(std.path.join(dir,"colibri-cuda.fatbin")) ??
+            fail Problem { message: "invalid CUDA program path" }
+        check_driver(Gpu.module(a.cuModuleLoad,mut d.cu.module,path),"cuModuleLoad colibri-cuda.fatbin")?
+        for i in 0..18 {
+            let name = std.ffi.CStr.from_str("graph_$i") ?? fail Problem { message: "invalid kernel name" }
+            let address: u64 = 0
+            check_driver(Gpu.function(a.cuModuleGetFunction,mut address,d.cu.module,name),"cuModuleGetFunction $i")?
+            d.cu.functions.push(address)
+        }
+    }
+    check_driver(Gpu.stream(a.cuStreamCreate,mut d.cu.stream,0),"cuStreamCreate")?
+}
+
+priv fn cu_close(d: Device) needs { Gpu } {
+    let a=d.cu.api
+    if d.cu.stream != 0 { let _=Gpu.single(a.cuStreamDestroy_v2,d.cu.stream) }
+    if d.cu.module != 0 { let _=Gpu.single(a.cuModuleUnload,d.cu.module) }
+    if d.cu.ctx != 0 { let _=Gpu.release(a.cuDevicePrimaryCtxRelease_v2,d.cu.index) }
+}
+
+priv fn cu_clear(mut d: Device) needs { Gpu } {
+    let a=d.cu.api
+    if d.cu.stream != 0 { let _=Gpu.single(a.cuStreamSynchronize,d.cu.stream) }
+    for g in d.cu.graphs { let _=Gpu.single(a.cuGraphExecDestroy,g) }
+    d.cu.graphs.clear()
+    if d.cu.host != 0 {
+        let _=Gpu.single(a.cuMemFreeHost,d.cu.host)
+        d.cu.host=0
+    }
+}
+
+priv fn cu_prepare(mut d: Device, size: u64) needs { Gpu } fails { Problem } {
+    let available: u64 = 0
+    let total: u64 = 0
+    check_driver(Gpu.mem_info(d.cu.api.cuMemGetInfo_v2,mut available,mut total),"cuMemGetInfo")?
+    if size+TILE > available { fail Problem { message: "insufficient CUDA memory for resident graph" } }
+    check_driver(Gpu.pinned(d.cu.api.cuMemHostAlloc,mut d.cu.host,(4*d.dim+8)*4,0),"cuMemHostAlloc")?
+}
+
+priv fn cu_alloc(d: Device, size: u64) -> Buffer needs { Gpu } fails { Problem } {
+    let b=Buffer { size }
+    check_driver(Gpu.malloc(d.cu.api.cuMemAlloc_v2,mut b.handle,size),"cuMemAlloc")?
+    b
+}
+
+priv fn cu_free(d: Device, b: Buffer) needs { Gpu } {
+    let _=Gpu.single(d.cu.api.cuMemFree_v2,b.handle)
+}
+
+priv fn cu_sync(d: Device) needs { Gpu } fails { Problem } {
+    check_driver(Gpu.single(d.cu.api.cuStreamSynchronize,d.cu.stream),"cuStreamSynchronize")?
+}
+
+priv fn cu_read(d: Device, offset: u64, mut output: [f32]) needs { Gpu } fails { Problem } {
+    check_driver(Gpu.download(d.cu.api.cuMemcpyDtoH_v2,mut output,d.scratch.handle+offset*4,output.len()*4),"cuMemcpyDtoH")?
+}
+
+priv fn cu_write(d: Device, b: Buffer, offset: u64, raw: [u8], floats: [f32]) needs { Gpu } fails { Problem } {
+    let fp=d.cu.api.cuMemcpyHtoD_v2
+    let dst=b.handle+offset
+    let rc=if raw.is_empty() { Gpu.upload_f(fp,dst,floats,floats.len()*4) }
+        else { Gpu.upload(fp,dst,raw,raw.len()) }
+    check_driver(rc,"cuMemcpyHtoD")?
+}
+
+priv fn cu_dispatch(d: Device, w: Buffer, op: [u32]) needs { Gpu } fails { Problem } {
+    // CUDA copies each kernel argument during launch or stream capture.
+    // Slot 0 holds the operation by value followed by two device addresses.
+    let p=d.scratchpad
+    assert op.len()==16
+    let _=Gpu.words(p,op,64)
+    let _=Gpu.wide(p+64,[w.handle,d.scratch.handle],16)
+    let kernel=d.cu.functions[op[0].to_u64()]
+    check_driver(Gpu.kernel(d.cu.api.cuLaunchKernel,kernel,op[1],1,1,128,1,1,0,d.cu.stream,
+        [p,p+64,p+72],0),"cuLaunchKernel")?
+}
+
+priv fn cu_pack(d: Device, part: [u8], op: [u32]) needs { Gpu } fails { Problem } {
+    send_data(d,d.weights,d.words*4,part,[])?
+    cu_dispatch(d,d.weights,op)?
+    cu_sync(d)?
+}
+
+priv fn cu_project(d: Device, b: Buffer, x: [f32], mut y: [f32], inner: u64, dtype: u64)
+    needs { Gpu } fails { Problem } {
+    send_data(d,d.scratch,0,[],x)?
+    let op: [u32;16]=[11,((y.len()+3)/4).to_u32(),x.len().to_u32(),y.len().to_u32(),
+        inner.to_u32(),dtype.to_u32(),0,0,0,0,0,0,0,0,0,0]
+    if inner != 0 {
+        op[1]=((inner+3)/4).to_u32()
+        op[5]=1
+        cu_dispatch(d,b,op)?
+        op[1]=((y.len()+3)/4).to_u32()
+        op[5]=2
+    }
+    cu_dispatch(d,b,op)?
+    cu_sync(d)?
+    cu_read(d,x.len(),mut y)?
+}
+
+priv fn capture_ops(d: Device, commands: [u32], mode: u64) needs { Gpu } fails { Problem } {
+    let a=d.cu.api
+    let host=d.cu.host
+    let v=d.scratch.handle
+    let stream=d.cu.stream
+    check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v,host,(d.dim+8)*4,stream),"capture input")?
+    if mode>=2 {
+        for r in 1..4 {
+            check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v+(8+r*d.pitch)*4,host+(8+r*d.dim)*4,
+                d.dim*4,stream),"capture batch input")?
+        }
+    }
+    for i in 0..commands.len()/16 {
+        let op=shape_op(commands[i*16..i*16+16],mode>=2,d.pitch)
+        cu_dispatch(d,d.weights,op)?
+    }
+    if mode%2==1 {
+        let n: u64=if mode>=2 { 16 } else { 4 }
+        check_driver(Gpu.transfer(a.cuMemcpyDtoHAsync_v2,host+4,v+4,n,stream),"capture output")?
+    }
+}
+
+priv fn cu_record(mut d: Device, commands: [u32], mode: u64) needs { Gpu } fails { Problem } {
+    let a=d.cu.api
+    let stream=d.cu.stream
+    let graph: u64=0
+    check_driver(Gpu.capture(a.cuStreamBeginCapture_v2,stream,1),"cuStreamBeginCapture")?
+    let captured=try capture_ops(d,commands,mode)
+    let end=Gpu.finish(a.cuStreamEndCapture,stream,mut graph)
+    defer { if graph!=0 { let _=Gpu.single(a.cuGraphDestroy,graph) } }
+    if captured is .Err(e) { fail e }
+    check_driver(end,"cuStreamEndCapture")?
+    let exec: u64=0
+    check_driver(Gpu.instantiate(a.cuGraphInstantiateWithFlags,mut exec,graph,0),"cuGraphInstantiate")?
+    d.cu.graphs.push(exec)
+    check_driver(Gpu.launch(a.cuGraphUpload,exec,stream),"cuGraphUpload")?
+    cu_sync(d)?
+}
+
+priv fn cu_step(d: Device, mode: u64) needs { Gpu } fails { Problem } {
+    check_driver(Gpu.launch(d.cu.api.cuGraphLaunch,d.cu.graphs[mode],d.cu.stream),"cuGraphLaunch")?
+    cu_sync(d)?
+}

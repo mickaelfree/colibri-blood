@@ -13,9 +13,9 @@ compile() (
     export BLOOD_DB="$db/$1"
     blood load .
     blood check
-    blood build -o "$out/$2"
+    blood build "$3" -o "$out/$2"
 )
-compile blood colibri-blood
+compile blood colibri-blood colibri.main
 for target do
     case "$target" in
         cuda|vulkan) make -C "$root/blood/gpu" OUT="$out" "$target" ;;
@@ -23,7 +23,7 @@ for target do
             (cd "$root/blood" && BLOOD_DB="$db/blood" blood build colibri.llama.main -o "$out/llama-blood")
             ;;
         desktop)
-            compile blood-desktop colibri-blood-desktop
+            compile blood-desktop colibri-blood-desktop desktop.main
             cat >"$out/colibri-gui" <<'LAUNCH'
 #!/bin/sh
 set -eu

@@ -1,0 +1,56 @@
+namespace colibri
+
+// A fixed-length measurement includes prefill through the first generated
+// token. A run with N outputs has N-1 additional decode steps.
+priv struct TimedRun { start: u64, first: u64, done: u64, tokens: Vec<u64> }
+
+priv fn by_id(mut m: Model, files: [std.ReadMap], ids: Vec<u64>, count: u64) -> TimedRun
+    needs { std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem } {
+    let start = std.sys.Clock.now()
+    let next = prefill(mut m, files, ids)?
+    let first = std.sys.Clock.now()
+    let result: Vec<u64> = []
+    let lookup = new_lookup(m.batch, ids)
+    for i in 0..count {
+        result.push(next)
+        if i + 1 < count { next = advance(mut m, files, mut lookup, next, count-i-1)? }
+    }
+    TimedRun { start, first, done: std.sys.Clock.now(), tokens: move result }
+}
+
+priv fn timing_fields(n: u64, steps: u64, start: u64, first: u64, done: u64) -> str {
+    let prompt = (first-start).to_f64() / 1000000.0
+    let decode = (done-first).to_f64() / 1000000.0
+    let pp = if prompt > 0.0 { n.to_f64()*1000.0/prompt } else { 0.0 }
+    let tg = if decode > 0.0 && steps > 1 { (steps-1).to_f64()*1000.0/decode } else { 0.0 }
+    let input = "\"cache_n\":0,\"prompt_n\":$n,\"prompt_ms\":${std.json.encode(prompt)},\"prompt_per_second\":${std.json.encode(pp)}"
+    let output = "\"predicted_n\":$steps,\"predicted_ms\":${std.json.encode(decode)},\"predicted_per_second\":${std.json.encode(tg)}"
+    "{$input,$output}"
+}
+
+priv fn benchmark(mut m: Model, files: [std.ReadMap], ids: Vec<u64>, settings: Settings)
+    needs { std.sys.Stdio, std.sys.Clock, Gpu, std.tasks.Tasks } fails { Problem, std.sys.IoError } {
+    let count = settings.tokens
+    check_prompt(m.config, ids, count, 0)?
+    if count < 2 || !greedy(settings.sampling) {
+        fail Problem { message: "benchmark requires at least two output tokens and --temp 0" }
+    }
+    m.gg[0].sampling.ignore_eos = true
+    let graph = m.gg[0].graph
+    let batch: u64 = if m.batch { 4 } else { 1 }
+    let backend = std.json.encode(settings.backend)
+    let warmup = by_id(mut m, files, ids, count)?
+    for i in 1..=settings.repetitions {
+        reset(mut m)
+        let trial = by_id(mut m, files, ids, count)?
+        for j in 0..count {
+            if trial.tokens[j] != warmup.tokens[j] {
+                fail Problem { message: "greedy output changed at token $j in run $i" }
+            }
+        }
+        if settings.stats { report(m, trial.start, trial.first, trial.done, count) }
+        let fields = timing_fields(ids.len(), count, trial.start, trial.first, trial.done)
+        let meta = "\"round\":$i,\"backend\":$backend,\"graph\":$graph,\"batch\":$batch"
+        std.sys.Stdio.write_out("{$meta,\"timings\":$fields,\"tokens\":${std.json.encode(trial.tokens)}}\n")?
+    }
+}

@@ -100,6 +100,14 @@ priv fn api_chat(t: Tokenizer, c: Config, raw: std.json.Cursor) -> Vec<u64>
     move ids
 }
 
+// A numeric prompt already includes any BOS or chat markers. Validate
+// every ID in check_prompt before giving the model its first token.
+priv fn completion_prompt(t: Tokenizer, c: Config, input: std.json.Cursor) -> Vec<u64>
+    fails { Problem, std.json.Bad } {
+    if input.kind()? == .Array { return input.decode<Vec<u64>>()? }
+    with_bos(c, encode(t, input.as_str()?)?, true)
+}
+
 priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings,
     body: [u8], route: str) -> str
     needs { std.sys.Clock, std.sys.Stdio, Gpu, std.tasks.Tasks } fails { Problem, std.json.Bad } {
@@ -120,7 +128,9 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
         fail Problem { message: "one response per request, stream=false" }
     }
     let dialog = route == "/v1/chat/completions"
+    let ignore_eos = raw.bool_or("ignore_eos", false)?
     let sampling = Sampling {
+        ignore_eos,
         temperature: raw.f64_or("temperature", settings.sampling.temperature.to_f64())?.to_f32(),
         k: raw.u64_or("top_k", settings.sampling.k)?,
         p: raw.f64_or("top_p", settings.sampling.p.to_f64())?.to_f32(),
@@ -128,6 +138,7 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     }
     check_sampling(sampling)?
     if m.gg.is_empty() {
+        if ignore_eos { fail Problem { message: "ignore_eos requires a GGUF model" } }
         if !greedy(sampling) { fail Problem { message: "sampling requires a GGUF model" } }
     } else {
         m.gg[0].sampling = sampling
@@ -136,7 +147,9 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     let count = raw.u64_or("max_tokens", raw.u64_or("max_completion_tokens", raw.u64_or("n_predict", settings.tokens)?)?)?
     if count > m.config.limit { fail Problem { message: "invalid token count" } }
     let ids = if dialog { api_chat(t, m.config, raw)? }
-        else { with_bos(m.config, encode(t, raw.field("prompt")?.as_str()?)?, true) }
+        else { completion_prompt(t, m.config, raw.field("prompt")?)? }
+    let return_ids = raw.bool_or("return_tokens", false)?
+    let generated = Vec.with_capacity<u64>(if return_ids { count } else { 0 })
     check_prompt(m.config, ids, count, 0)?
     reset(mut m)
     let start = std.sys.Clock.now()
@@ -145,16 +158,20 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     let lookup = new_lookup(m.batch, ids)
     let bytes: Vec<u8> = []
     let n: u64 = 0
-    while n < count && !stop(t, m.config, id) {
+    while n < count && (ignore_eos || !stop(t, m.config, id)) {
+        if return_ids { generated.push(id) }
         bytes.append_copy(t.pieces[id])
         n += 1
         if n < count { id = advance(mut m, files, mut lookup, id, count-n)? }
     }
-    if settings.stats { report(m, start, first, std.sys.Clock.now(), n) }
+    let done = std.sys.Clock.now()
+    if settings.stats { report(m, start, first, done, n) }
     let text = std.json.encode(std.text.from_utf8_lossy(bytes))
     let finish = if n == count { "length" } else { "stop" }
     if route == "/completion" {
-        return "{\"content\":$text,\"tokens_predicted\":$n,\"tokens_evaluated\":${ids.len()},\"stop\":true}"
+        let timings = timing_fields(ids.len(), n, start, first, done)
+        let meta = "\"tokens\":${std.json.encode(generated)},\"timings\":$timings"
+        return "{\"content\":$text,\"tokens_predicted\":$n,\"tokens_evaluated\":${ids.len()},\"stop\":true,$meta}"
     }
     let kind = if dialog { "chat.completion" } else { "text_completion" }
     let item = if dialog { "\"message\":{\"role\":\"assistant\",\"content\":$text}" } else { "\"text\":$text" }

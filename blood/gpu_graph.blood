@@ -1,0 +1,116 @@
+namespace colibri
+
+priv fn block_words(dtype: u64) -> u64 {
+    match dtype { 12 => 48, 13 => 56, 14 => 64, _ => 0 }
+}
+
+// The first eight words are shared with the host. A recorded program reads
+// one or four contiguous embeddings and produces up to four greedy IDs.
+priv fn begin_graph(mut d: Device, weights: u64, scratch: u64, dim: u64) needs { Gpu, std.sys.Fs } fails { Problem } {
+    if weights == 0 || weights > (4294967295-STAGING)/4 || dim == 0 || dim > 65536 ||
+       scratch < dim+8 || scratch > 1073741823 { fail Problem { message: "invalid graph geometry" } }
+    d.dim = dim
+    d.words = weights
+    if d.cuda { cu_prepare(mut d, weights*4+STAGING+scratch*4)? }
+    else { vk_prepare(mut d)? }
+    d.weights = storage(d, weights*4+STAGING)?
+    d.scratch = storage(d, scratch*4)?
+    if !d.cuda { vk_bind(d,d.weights,d.scratch)? }
+}
+
+priv fn put_weight(d: Device, offset: u64, dtype: u64, raw: [u8]) needs { Gpu } fails { Problem } {
+    if offset >= d.words || raw.is_empty() { fail Problem { message: "invalid weight offset" } }
+    if dtype == 0 {
+        if raw.len()%4 != 0 || raw.len()/4 > d.words-offset { fail Problem { message: "invalid F32 span" } }
+        send_data(d,d.weights,offset*4,raw,[])?
+        return
+    }
+    let bytes = gg_bytes(dtype,256)?
+    let words = block_words(dtype)
+    if words == 0 || raw.len()%bytes != 0 || raw.len()/bytes > (d.words-offset)/words {
+        fail Problem { message: "invalid packed graph tensor" }
+    }
+    let limit = STAGING / bytes / 2 * 2
+    let at: u64 = 0
+    while at < raw.len()/bytes {
+        let n = std.num.min(limit,raw.len()/bytes-at)
+        let part = raw[at*bytes..(at+n)*bytes]
+        let op: [u32;16] = [0,((n+3)/4).to_u32(),d.words.to_u32(),(offset+at*words).to_u32(),
+                            dtype.to_u32(),n.to_u32(),0,0,0,0,0,0,0,0,0,0]
+        if d.cuda { cu_pack(d,part,op)? }
+        else { vk_pack(d,part,op)? }
+        at += n
+    }
+}
+
+priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu } fails { Problem } {
+    let count = commands.len()/16
+    if commands.len()%16 != 0 || count < 3 || count > 32768 || body == 0 || body >= count ||
+       commands[(count-2)*16] != 9 || commands[(count-1)*16] != 10 {
+        fail Problem { message: "invalid graph command list" }
+    }
+    d.pitch = commands[15].to_u64()
+    d.logits = commands[(count-2)*16+2].to_u64()
+    d.vocab = commands[(count-2)*16+4].to_u64()
+    if d.pitch < d.dim || 8+d.pitch*4 > d.scratch.size/4 || d.vocab > 1048576 ||
+       d.logits+d.vocab > d.pitch+8 { fail Problem { message: "invalid graph layout" } }
+    for i in 0..count {
+        let kind = commands[i*16]
+        let size = commands[i*16+1]
+        if kind == 0 || kind == 11 || kind > 14 || size == 0 || size > 262144 {
+            fail Problem { message: "invalid GPU command $i" }
+        }
+    }
+    for mode in 0..4 {
+        let end = if mode%2 == 1 { count } else { body }
+        if d.cuda { cu_record(mut d,commands[..end*16],mode)? }
+        else { vk_record(d,commands[..end*16],mode)? }
+    }
+    d.ready = true
+}
+
+priv fn shape_op(cmd: [u32], batch: bool, pitch: u64) -> [u32;16] {
+    let op: [u32;16] = [0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    for i in 0..16 { op[i] = cmd[i] }
+    op[15] = pitch.to_u32()
+    op[14] = if batch { 3 } else { 0 }
+    if op[0] >= 12 {
+        let rows: u32 = if batch { 4 } else { 2 }
+        if batch { op[0] += 3 }
+        op[1] = (op[1]+rows-1)/rows
+    } else if batch && op[0] != 6 && op[0] != 7 { op[1] *= 4 }
+    op
+}
+
+priv fn gpu_step(device: u64, x: [f32], pos: u64, predict: bool, mut out: [u32])
+    needs { Gpu } fails { Problem } {
+    let d = std.hot.box_take<Device>(device)
+    defer std.hot.box_put(device, move d)
+    let n=out.len()
+    if !d.ready || (n != 1 && n != 4) || x.len() != d.dim*n || pos+n > 4096 {
+        fail Problem { message: "invalid graph input" }
+    }
+    let mode: u64 = (if predict { 1 } else { 0 }) + (if n==4 { 2 } else { 0 })
+    let host = if d.cuda { d.cu.host } else { d.vk.staging.host }
+    let _ = Gpu.floats(host, [pos.to_f32(),0.0,0.0,0.0,0.0,0.0,0.0,0.0],32)
+    let _ = Gpu.floats(host+32,x,x.len()*4)
+    if d.cuda { cu_step(d,mode)? } else { vk_step(d,mode)? }
+    if predict {
+        let values: [f32;4] = [0.0,0.0,0.0,0.0]
+        let _ = Gpu.load(mut values,host+4,n*4)
+        for i in 0..n {
+            if !values[i].is_finite() || values[i] < 0.0 || values[i] >= d.vocab.to_f32() {
+                fail Problem { message: "invalid GPU token or non-finite logits" }
+            }
+            out[i]=values[i].to_u32()
+        }
+    }
+}
+
+priv fn gpu_logits(device: u64, row: u64, mut output: [f32]) needs { Gpu } fails { Problem } {
+    let d=std.hot.box_take<Device>(device)
+    defer std.hot.box_put(device, move d)
+    if !d.ready || row >= 4 || output.len()!=d.vocab { fail Problem { message: "invalid logits size" } }
+    if d.cuda { cu_read(d,d.logits+row*d.pitch,mut output)? }
+    else { vk_read(d,d.logits+row*d.pitch,mut output)? }
+}
