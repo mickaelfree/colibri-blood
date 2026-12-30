@@ -65,11 +65,25 @@ La route `/completion` accepte aussi un tableau d’identifiants dans `prompt` s
 
 Les deux exécutables proposent également [les routes OpenAI locales](README.md#api-locale). Chaque requête repart d’un contexte vide. Le serveur traite une requête à la fois sur la boucle locale, sans streaming HTTP.
 
+### Conversations Qwen
+
+Avec les GGUF Qwen2.5 Instruct, Qwen3 et Qwen3.5 testés, `POST /apply-template` rend le texte envoyé au modèle par `/v1/chat/completions`. La réponse contient le champ `prompt`. Le serveur lit les marqueurs et le message système par défaut dans les métadonnées du GGUF. Il n’exécute aucun code Jinja. Donne un message système facultatif puis des messages texte alternés, en terminant par `user`. Les appels d’outils, les images et les gabarits personnalisés ne sont pas pris en charge.
+
+```sh
+curl -s -H 'Content-Type: application/json' http://127.0.0.1:8080/apply-template \
+  -d '{"messages":[{"role":"system","content":"Réponds en français."},{"role":"user","content":"Que vaut 2 + 3 ?"}],"chat_template_kwargs":{"enable_thinking":false}}'
+```
+
+- Qwen3 et Qwen3.5 acceptent `chat_template_kwargs.enable_thinking`. Par défaut, la réponse sépare `message.reasoning_content` du texte final `message.content` quand le modèle produit un raisonnement. `"reasoning_format":"none"` conserve les balises dans le texte.
+- Avec `/tokenize`, `parse_special` vaut `true` par défaut. La valeur `false` traite les marqueurs de contrôle comme du texte. Sur Qwen, `/detokenize` restitue aussi les marqueurs. Le serveur compte le token de fin parmi les tokens générés sans en afficher le texte.
+- Sur Qwen3.5, les points de reprise du calcul récurrent dépendent des tours du dialogue. `/completion` avec les mêmes identifiants peut donc donner une suite différente de la route de chat, y compris dans llama.cpp. Le [test de dialogue](tools/qwen_chat.py) compare chaque route à son équivalent sur le même GPU.
+- En dialogue interactif, le programme conserve le cache de la session et ajoute chaque tour à la suite. La route HTTP reconstruit tout l’historique et retire les blocs de raisonnement achevés des tours précédents sur Qwen3 et Qwen3.5.
+
 ## Couverture et limites
 
 Les deux exécutables partagent les [familles GGUF et formats de poids](README.md#modèles-et-formats). Llama utilise le RoPE par paires adjacentes et l’attention groupée. Les modèles sans normalisation des requêtes et des clés sont pris en charge. La voie accélérée gère les variantes denses compatibles. Le contexte est limité à 4 096 tokens ou au maximum déclaré par le modèle, si celui-ci est inférieur.
 
-Ce portage ne remplace pas l’API C de libllama. Il reste à porter entre autres le placement par couche, les grammaires, les adaptateurs LoRA, le multimodal, les autres familles et la totalité des options de ligne de commande. Les gabarits de chat sont prédéfinis, avec reconnaissance du format TinyLlama. L’option `-ngl` accepte seulement `0` pour le CPU et `99` ou `all` pour CUDA. Pour Vulkan, passe `--backend vulkan`.
+Ce portage ne remplace pas l’API C de libllama. Il reste à porter entre autres le placement par couche, les grammaires, les adaptateurs LoRA, le multimodal, les autres familles et la totalité des options de ligne de commande. Les gabarits de chat sont prédéfinis, avec reconnaissance de TinyLlama et des variantes texte Qwen décrites ci-dessus. L’option `-ngl` accepte seulement `0` pour le CPU et `99` ou `all` pour CUDA. Pour Vulkan, passe `--backend vulkan`.
 
 ## Vérification croisée
 

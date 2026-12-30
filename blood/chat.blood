@@ -24,6 +24,9 @@ priv fn instruct(t: Tokenizer, c: Config, text: str, first: bool) -> Vec<u64> fa
     let prefix = if first { "|||IP_ADDRESS|||" } else { "\n" }
     let sep = if first { "" } else { "\n" }
     if t.gg is .Some(spec) {
+        if spec.qwen is .Some(chat) {
+            return with_bos(c, encode(t, qwen_line(t.unicode, chat, text, first))?, first)
+        }
         if spec.zephyr {
             return with_bos(c, encode(t, "${sep}<|user|>\n$text</s>\n<|assistant|>\n")?, first)
         }

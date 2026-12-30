@@ -3,13 +3,13 @@ namespace colibri
 // A recurrent model has a separate final checkpoint batch. Track both
 // boundaries in absolute positions so later chat turns use their own
 // geometry. This metadata never comes from predicted token values.
-priv fn start_prompt(mut m: Model, length: u64) -> u64 {
+priv fn start_prompt(mut m: Model, length: u64, tail: u64) -> u64 {
     if m.gg.is_empty() || !m.gg[0].graph { return 0 }
     let d = std.hot.box_take<Device>(m.device)
     m.tensor = d.tensor
     d.prompt_start = m.position
     d.prompt_end = m.position+length
-    d.tail = checkpoint_tail(d.tensor && m.config.arch=="qwen35",length)
+    d.tail = if d.tensor { tail } else { 0 }
     let limit = vector_limit(d.cuda,d.vk.stream_k)
     std.hot.box_put(m.device,move d)
     limit

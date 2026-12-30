@@ -74,6 +74,11 @@ priv fn end_turn(t: Tokenizer, c: Config) -> Option<u64> {
 
 priv fn api_chat(t: Tokenizer, c: Config, raw: std.json.Cursor) -> Vec<u64>
     fails { std.json.Bad, Problem } {
+    if t.gg is .Some(spec) {
+        if spec.qwen is .Some(chat) {
+            return with_bos(c, encode(t, qwen_render(t.unicode, chat, raw)?)?, true)
+        }
+    }
     let messages = raw.field("messages")?
     let ids: Vec<u64> = []
     let user = true
@@ -114,14 +119,23 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     let doc = std.json.Cursor.new(body)
     let raw = doc.next_doc()? ?? fail Problem { message: "empty request" }
     if doc.next_doc()?.is_some() { fail Problem { message: "multiple JSON documents" } }
+    if route == "/apply-template" {
+        if t.gg is .Some(spec) {
+            if spec.qwen is .Some(chat) {
+                let prompt = std.json.encode(qwen_render(t.unicode, chat, raw)?)
+                return "{\"prompt\":$prompt}"
+            }
+        }
+        fail Problem { message: "expected a supported Qwen text template" }
+    }
     if route == "/tokenize" {
-        let tokens = encode(t, raw.field("content")?.as_str()?)?
+        let tokens = encode_input(t, raw.field("content")?.as_str()?, raw.bool_or("parse_special", true)?)?
         let ids = with_bos(m.config, move tokens, raw.bool_or("add_special", false)?)
         return "{\"tokens\":${std.json.encode(ids)}}"
     }
     if route == "/detokenize" {
         let ids = raw.field("tokens")?.decode<Vec<u64>>()?
-        let text = detokenize(t, m.config, ids)?
+        let text = decoded_text(t, m.config, ids, m.config.arch.starts_with("qwen"))?
         return "{\"content\":${std.json.encode(text)}}"
     }
     if raw.bool_or("stream", false)? || raw.u64_or("n", 1)? != 1 {
@@ -148,36 +162,68 @@ priv fn completion(mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: S
     if count > m.config.limit { fail Problem { message: "invalid token count" } }
     let ids = if dialog { api_chat(t, m.config, raw)? }
         else { completion_prompt(t, m.config, raw.field("prompt")?)? }
+    let cuts: Vec<u64> = []
+    if dialog && m.config.arch == "qwen35" {
+        let user = encode(t, "<|im_start|>user\n")?
+        cuts = chat_checkpoints(ids, user)
+    }
     let return_ids = raw.bool_or("return_tokens", false)?
     let generated = Vec.with_capacity<u64>(if return_ids { count } else { 0 })
     check_prompt(m.config, ids, count, 0)?
     reset(mut m)
     let start = std.sys.Clock.now()
-    let id = prefill(mut m, files, ids)?
+    let id: u64 = 0
+    if cuts.is_empty() {
+        id = prefill(mut m, files, ids)?
+    } else {
+        let at: u64 = 0
+        for end in cuts {
+            id = prefill_window(mut m, files, ids[at..end], 0, end == ids.len())?
+            at = end
+        }
+    }
     let first = std.sys.Clock.now()
     let lookup = new_lookup(m.batch, ids)
     let bytes: Vec<u8> = []
     let n: u64 = 0
-    while n < count && (ignore_eos || !stop(t, m.config, id)) {
+    let stopped = false
+    while n < count {
         if return_ids { generated.push(id) }
-        bytes.append_copy(t.pieces[id])
         n += 1
+        // The server counts the final stop token but does not print it.
+        if !ignore_eos && stop(t, m.config, id) {
+            stopped = true
+            break
+        }
+        bytes.append_copy(t.pieces[id])
         if n < count { id = advance(mut m, files, mut lookup, id, count-n)? }
     }
     let done = std.sys.Clock.now()
     if settings.stats { report(m, start, first, done, n) }
-    let text = std.json.encode(std.text.from_utf8_lossy(bytes))
-    let finish = if n == count { "length" } else { "stop" }
+    let output = std.text.from_utf8_lossy(bytes)
+    let finish = if stopped { "stop" } else { "length" }
     if route == "/completion" {
+        let text = std.json.encode(output)
         let timings = timing_fields(ids.len(), n, start, first, done)
         let meta = "\"tokens\":${std.json.encode(generated)},\"timings\":$timings"
         return "{\"content\":$text,\"tokens_predicted\":$n,\"tokens_evaluated\":${ids.len()},\"stop\":true,$meta}"
     }
     let kind = if dialog { "chat.completion" } else { "text_completion" }
-    let item = if dialog { "\"message\":{\"role\":\"assistant\",\"content\":$text}" } else { "\"text\":$text" }
+    let item = if dialog { assistant_item(t, raw, output)? } else { "\"text\":${std.json.encode(output)}" }
     let usage = "{\"prompt_tokens\":${ids.len()},\"completion_tokens\":$n,\"total_tokens\":${ids.len()+n}}"
     let created = std.time.wall_ns() / 1000000000
     "{\"id\":\"cmpl-$start\",\"model\":\"colibri-blood\",\"created\":$created,\"object\":\"$kind\",\"choices\":[{\"index\":0,$item,\"finish_reason\":\"$finish\"}],\"usage\":$usage}"
+}
+
+priv fn assistant_item(t: Tokenizer, raw: std.json.Cursor, output: str) -> str fails { std.json.Bad } {
+    if t.gg is .Some(spec) {
+        if spec.qwen is .Some(chat) {
+            let msg = qwen_message(chat, raw, output)?
+            return "\"message\":$msg"
+        }
+    }
+    let content = std.json.encode(output)
+    "\"message\":{\"role\":\"assistant\",\"content\":$content}"
 }
 
 priv fn handle(fd: std.os.Fd, mut m: Model, files: [std.ReadMap], t: Tokenizer, settings: Settings)
@@ -206,7 +252,8 @@ priv fn handle(fd: std.os.Fd, mut m: Model, files: [std.ReadMap], t: Tokenizer, 
         return r#"{"object":"list","data":[{"id":"colibri-blood","object":"model","owned_by":"local","created":0}]}"#
     }
     if req.method != "POST" || (req.path != "/v1/completions" && req.path != "/v1/chat/completions" &&
-       req.path != "/tokenize" && req.path != "/detokenize" && req.path != "/completion") {
+       req.path != "/tokenize" && req.path != "/detokenize" && req.path != "/completion" &&
+       req.path != "/apply-template") {
         fail Problem { message: "unknown endpoint" }
     }
     completion(mut m, files, t, settings, buf.view_of()[at+4..end], req.path)?

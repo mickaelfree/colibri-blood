@@ -130,6 +130,66 @@ priv fn checkpoint_tail(hybrid: bool, length: u64) -> u64 {
     if hybrid && length>4 { 4 } else { 0 }
 }
 
+// For hybrid chat, llama-server can checkpoint before a user turn as
+// well as 4 and 4+ubatch positions before the end. Its 8192-token minimum
+// spacing exceeds our context. Once a user checkpoint exists, only the
+// last user turn forces another break. The checkpoint is taken *before*
+// processing a batch, so a first batch starting at zero cannot save one.
+priv fn chat_checkpoints(ids: [u64], user: [u64]) -> Vec<u64> {
+    let ends: Vec<u64> = []
+    if user.is_empty() || ids.len() <= user.len() { return move ends }
+    let starts = Vec.filled<bool>(ids.len(), false)
+    let last: u64 = 0
+    let stop = ids.len()-user.len()+1
+    for i in 1..stop {
+        if ids[i] != user[0] { continue }
+        let j: u64 = 1
+        while j < user.len() && ids[i+j] == user[j] { j += 1 }
+        if j == user.len() {
+            starts[i] = true
+            last = i
+        }
+    }
+    if last == 0 { return move ends }
+    let saved = false
+    let start: u64 = 0
+    for pos in 1..ids.len() {
+        let left = ids.len()-pos
+        if (starts[pos] && (!saved || pos == last)) || left == 4 ||
+           left == 4 + MICROBATCH || pos-start == 2048 {
+            if start > 0 && (starts[start] || left < MICROBATCH) { saved = true }
+            ends.push(pos)
+            start = pos
+        }
+    }
+    ends.push(ids.len())
+    move ends
+}
+
+test "hybrid chat splits include user turns and the final two checkpoint positions" {
+    let marker: Vec<u64> = [42, 7]
+    let ids = Vec.filled<u64>(25, 0)
+    ids[0] = 42
+    ids[1] = 7
+    ids[24] = 42
+    assert chat_checkpoints(ids, marker).is_empty()
+    ids[13] = 42
+    ids[14] = 7
+    let single: Vec<u64> = [13, 21, 25]
+    assert chat_checkpoints(ids, marker) == single
+    for pos in [2u64, 5u64, 8u64] {
+        ids[pos] = 42
+        ids[pos+1] = 7
+    }
+    let many: Vec<u64> = [2, 5, 13, 21, 25]
+    assert chat_checkpoints(ids, marker) == many
+    let large = Vec.filled<u64>(4096, 0)
+    large[2049] = 42
+    large[2050] = 7
+    let expected: Vec<u64> = [2048, 2049, 3580, 4092, 4096]
+    assert chat_checkpoints(large, marker) == expected
+}
+
 // With NV cooperative_matrix2 the narrow matrix path starts at five
 // columns. Other Vulkan drivers still use vector products through eight.
 // CUDA has two distinct vector reduction trees within that range.

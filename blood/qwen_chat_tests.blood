@@ -1,0 +1,83 @@
+namespace colibri
+
+priv fn chat_test_config(arch: str) -> Config {
+    Config { arch: arch.clone(), dim: 32, inner: 64, heads: 1, vocab: 16, layers: 1,
+        experts: 0, top: 0, normalize: false, limit: 256, eps: 0.000001, theta: 10000.0, eos: .Some(1) }
+}
+
+priv fn chat_test_tokens(c: Config, template: str) -> Tokenizer fails { Problem, std.json.Bad } {
+    let g = gg_empty("", 3)
+    g.arch = c.arch.clone()
+    g.tokens = ["<|im_start|>", "<|im_end|>", "user", "assistant", "system", "Ċ", "Ġ",
+        "x", "y", "S", "<think>", "</think>", "a", "b", "ab", "ba"]
+    g.kinds = [3, 3, 4, 4, 4, 1, 1, 1, 1, 1, 4, 4, 1, 1, 3, 4]
+    g.strings.insert("tokenizer.ggml.pre", c.arch.clone())
+    g.strings.insert("tokenizer.chat_template", template.clone())
+    gg_tokenizer(g, c.vocab)?
+}
+
+test "Qwen ChatML uses the literal GGUF system default only on the first turn" {
+    let c = chat_test_config("qwen2")
+    let t = chat_test_tokens(c, r#"{{ '<|im_start|>system\nS<|im_end|>\n' }}"#)?
+    let user = "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n"
+    assert instruct(t, c, "x", true)? == encode(t, "<|im_start|>system\nS<|im_end|>\n$user")?
+    assert instruct(t, c, "x", false)? == encode(t, "\n$user")?
+    let bytes = std.bytes.of_str(r#"{"messages":[{"role":"system","content":""},{"role":"user","content":"x"}]}"#)
+    assert api_chat(t, c, std.json.Cursor.new(bytes))? == encode(t, "<|im_start|>system\n<|im_end|>\n$user")?
+}
+
+test "Qwen 3.5 preserves roles and strips prior reasoning before the final generation prefix" {
+    let c = chat_test_config("qwen35")
+    let t = chat_test_tokens(c, "<|im_start|><|im_end|> enable_thinking <think> </think>")?
+    let bytes = std.bytes.of_str(r#"{"messages":[{"role":"system","content":" S "},{"role":"user","content":" x "},{"role":"assistant","content":"<think>x</think>\n\ny "},{"role":"user","content":"\u00a0x\u00a0"}]}"#)
+    let system = "<|im_start|>system\nS<|im_end|>\n"
+    let user = "<|im_start|>user\nx<|im_end|>\n<|im_start|>assistant\n"
+    assert api_chat(t, c, std.json.Cursor.new(bytes))? == encode(t, "$system${user}y<|im_end|>\n$user<think>\n")?
+    assert instruct(t, c, "x", true)? == encode(t, "$user<think>\n")?
+}
+
+test "Qwen 3 leaves whitespace intact and supports disabling thinking" {
+    let c = chat_test_config("qwen3")
+    let t = chat_test_tokens(c, "<|im_start|><|im_end|> enable_thinking <think> </think>")?
+    let bytes = std.bytes.of_str(r#"{"messages":[{"role":"user","content":" x "}],"chat_template_kwargs":{"enable_thinking":false}}"#)
+    let turn = "<|im_start|>user\n x <|im_end|>\n<|im_start|>assistant\n"
+    assert instruct(t, c, " x ", true)? == encode(t, turn)?
+    assert api_chat(t, c, std.json.Cursor.new(bytes))? == encode(t, "$turn<think>\n\n</think>\n\n")?
+}
+
+test "chat whitespace trimming preserves inner and zero-width spaces" {
+    let u = unicode_tables(false)?
+    assert qwen_trim(u, "  　x y　") == "x y"
+    assert qwen_trim(u, "  \n ") == ""
+    assert qwen_trim(u, " ​y ") == "​y"
+}
+
+test "literal control tokens stay separate from user-defined tokens" {
+    let c = chat_test_config("qwen2")
+    let t = chat_test_tokens(c, "")?
+    let special: Vec<u64> = [14, 15]
+    let plain: Vec<u64> = [12, 13, 15]
+    assert encode(t, "abba")? == special
+    assert encode_input(t, "abba", false)? == plain
+    let ids: Vec<u64> = [0, 7, 1]
+    assert decoded_text(t, c, ids, true)? == "<|im_start|>x<|im_end|>"
+    assert detokenize(t, c, ids)? == "<|im_start|>x"
+}
+
+test "chat separates complete and partial reasoning without trimming the answer" {
+    let chat = QwenChat { style: .Qwen3, system: "" }
+    let hybrid = QwenChat { style: .Qwen35, system: "" }
+    let bytes = std.bytes.of_str("{}")
+    let raw = std.json.Cursor.new(bytes)
+    let pair = qwen_message(chat, raw, "<think>\nx\n</think>\n\n  y")?
+    let body = std.bytes.of_str(pair)
+    let msg = std.json.Cursor.new(body)
+    assert msg.field("reasoning_content")?.as_str()? == "x\n"
+    assert msg.field("content")?.as_str()? == "  y"
+    assert qwen_message(hybrid, raw, "x\n</think>\n\n  y")? == pair
+    let partial = qwen_message(hybrid, raw, "x")?
+    assert partial == r#"{"role":"assistant","content":"","reasoning_content":"x"}"#
+    let opts = std.bytes.of_str(r#"{"reasoning_format":"none"}"#)
+    let unsplit = qwen_message(hybrid, std.json.Cursor.new(opts), "x")?
+    assert unsplit == r#"{"role":"assistant","content":"<think>\nx"}"#
+}

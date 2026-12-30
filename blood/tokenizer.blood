@@ -154,9 +154,13 @@ priv fn ordinary(t: Tokenizer, s: str, mut out: Vec<u64>) fails { Problem } {
 }
 
 priv fn encode(t: Tokenizer, input: str) -> Vec<u64> fails { Problem } {
+    encode_input(t, input, true)?
+}
+
+priv fn encode_input(t: Tokenizer, input: str, parse_special: bool) -> Vec<u64> fails { Problem } {
     if input.len() > 131072 { fail Problem { message: "prompt too long" } }
     let s = normalize(t.unicode, input)
-    if t.gg is .Some(spec) { return gg_encode(t, spec, s)? }
+    if t.gg is .Some(spec) { return gg_encode(t, spec, s, parse_special)? }
     let out: Vec<u64> = []
     let start: u64 = 0
     let at: u64 = 0
@@ -164,6 +168,7 @@ priv fn encode(t: Tokenizer, input: str) -> Vec<u64> fails { Problem } {
         let n: u64 = 0
         let id: u64 = 0
         for extra in t.added {
+            if extra.special && !parse_special { continue }
             if extra.text.len() > n && s[at..].starts_with(extra.text) {
                 id = extra.id
                 n = extra.text.len()

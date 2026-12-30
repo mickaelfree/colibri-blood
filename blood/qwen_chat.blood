@@ -1,0 +1,160 @@
+namespace colibri
+
+// Text-only variants of the ChatML templates shipped with Qwen.
+// Never execute instructions from the model's template.
+@derive(Copy, std.Eq)
+priv enum QwenStyle { ChatML, Qwen3, Qwen35 }
+
+priv struct QwenChat {
+    style: QwenStyle,
+    system: str
+}
+
+// Qwen2.5 Instruct includes a literal default between the two markers.
+// Ignore expressions, tool descriptions and unsupported escape sequences.
+priv fn qwen_default_system(template: str) -> str {
+    let start = r#"<|im_start|>system\n"#
+    let at: u64 = 0
+    while at < template.len() {
+        let next = template.find_from(start, at) ?? template.len()
+        if next == template.len() { break }
+        at = next + start.len()
+        let end = template.find_from("<|im_end|>", at) ?? template.len()
+        if end == template.len() { break }
+        if end == at || end-at > 4096 { continue }
+        let value = template[at..end]
+        if !value.contains("'") && !value.contains("\"") && !value.contains("\\") &&
+            !value.contains("{") && !value.contains("<|") { return value.clone() }
+    }
+    ""
+}
+
+priv fn qwen_chat_profile(arch: str, template: str) -> Option<QwenChat> {
+    if template.len() > 262144 || !template.contains("<|im_start|>") ||
+       !template.contains("<|im_end|>") { return .None }
+    let think = template.contains("enable_thinking") && template.contains("</think>")
+    let style: QwenStyle = match arch {
+        "qwen2" => .ChatML,
+        "qwen3" | "qwen3moe" => if think { .Qwen3 } else { .ChatML },
+        "qwen35" | "qwen35moe" => if think { .Qwen35 } else { .ChatML },
+        _ => return .None
+    }
+    let system = if arch == "qwen2" { qwen_default_system(template) } else { "" }
+    .Some(QwenChat { style, system })
+}
+
+priv fn qwen_thinking(chat: QwenChat, raw: std.json.Cursor) -> bool fails { std.json.Bad } {
+    if chat.style == .ChatML { return false }
+    if raw.opt_field("chat_template_kwargs")? is .Some(opts) {
+        return opts.bool_or("enable_thinking", true)?
+    }
+    true
+}
+
+priv fn qwen_generation(chat: QwenChat, think: bool) -> str {
+    let suffix = if chat.style == .ChatML { "" }
+        else if !think { "<think>\n\n</think>\n\n" }
+        else if chat.style == .Qwen35 { "<think>\n" }
+        else { "" }
+    "<|im_start|>assistant\n$suffix"
+}
+
+priv fn qwen_plain_turn(role: str, content: str) -> str {
+    "<|im_start|>$role\n$content<|im_end|>\n"
+}
+
+priv fn qwen_default_turn(chat: QwenChat) -> str {
+    if chat.system.is_empty() { "" } else { qwen_plain_turn("system", chat.system) }
+}
+
+// Jinja's trim uses Python whitespace, which also includes the four
+// ASCII separators. The tokenizer's whitespace table alone does not.
+priv fn qwen_trim(u: Unicode, text: str) -> str {
+    let start = text.len()
+    let end: u64 = 0
+    let at: u64 = 0
+    for cp in text.chars() {
+        let next = at + std.text.decode_char(text, at).len
+        if !(cp >= 28 && cp <= 31) && !in_ranges(cp, u.spaces) {
+            if start == text.len() { start = at }
+            end = next
+        }
+        at = next
+    }
+    if end == 0 { "" } else { text[start..end].clone() }
+}
+
+priv fn qwen_line(u: Unicode, chat: QwenChat, text: str, first: bool) -> str {
+    let start = if first { qwen_default_turn(chat) } else { "\n" }
+    let content = if chat.style == .Qwen35 { qwen_trim(u, text) } else { text.clone() }
+    let turn = qwen_plain_turn("user", content)
+    let suffix = qwen_generation(chat, true)
+    "$start$turn$suffix"
+}
+
+priv fn qwen_after_reasoning(content: str) -> str {
+    let end = "</think>"
+    let pos: u64 = 0
+    loop {
+        let next = content.find_from(end, pos) ?? content.len()
+        if next == content.len() { break }
+        pos = next + end.len()
+    }
+    if pos > 0 {
+        while pos < content.len() && content.byte(pos) == 10 { pos += 1 }
+    }
+    content[pos..].clone()
+}
+
+// Only completed historical turns appear before the final user message.
+// The Qwen3 templates drop their reasoning blocks from the next prompt.
+priv fn qwen_render(u: Unicode, chat: QwenChat, raw: std.json.Cursor) -> str fails { std.json.Bad, Problem } {
+    let messages = raw.field("messages")?
+    let prompt = ""
+    let user = true
+    let index: u64 = 0
+    while messages.next_elem()? is .Some(item) {
+        let role = item.field("role")?.as_str()?
+        let content = item.field("content")?.as_str()?
+        if chat.style == .Qwen35 { content = qwen_trim(u, content) }
+        if index == 0 && role == "system" {
+            prompt.push(qwen_plain_turn(role, content))
+        } else if user && role == "user" {
+            if index == 0 { prompt.push(qwen_default_turn(chat)) }
+            prompt.push(qwen_plain_turn(role, content))
+            user = false
+        } else if !user && role == "assistant" {
+            if chat.style != .ChatML && item.opt_str("reasoning_content")?.is_none() {
+                content = qwen_after_reasoning(content)
+            }
+            prompt.push(qwen_plain_turn(role, content))
+            user = true
+        } else { fail Problem { message: "expected alternating text messages" } }
+        index += 1
+        if index > 256 || prompt.len() > 131072 { fail Problem { message: "conversation too long" } }
+    }
+    if user { fail Problem { message: "last message must be from the user" } }
+    prompt.push(qwen_generation(chat, qwen_thinking(chat, raw)?))
+    move prompt
+}
+
+// Qwen3 emits its opening tag. In Qwen3.5 the *prompt* supplies it.
+// The chat endpoint separates reasoning from the visible answer, even
+// when generation stops partway through a reasoning block.
+priv fn qwen_message(chat: QwenChat, raw: std.json.Cursor, output: str) -> str fails { std.json.Bad } {
+    let active = qwen_thinking(chat, raw)?
+    let prefix = if active && chat.style == .Qwen35 { "<think>\n" } else { "" }
+    let text = "$prefix$output"
+    let format = raw.opt_str("reasoning_format")? ?? "auto"
+    if active && format != "none" && text.starts_with("<think>") {
+        let start: u64 = if text.starts_with("<think>\n") { 8 } else { 7 }
+        let end = text.find_from("</think>", start) ?? text.len()
+        let body = if end == text.len() { end } else { end+8 }
+        while body < text.len() && text.byte(body) == 10 { body += 1 }
+        let thinking = std.json.encode(text[start..end].clone())
+        let answer = std.json.encode(text[body..].clone())
+        return "{\"role\":\"assistant\",\"content\":$answer,\"reasoning_content\":$thinking}"
+    }
+    let content = std.json.encode(text)
+    "{\"role\":\"assistant\",\"content\":$content}"
+}

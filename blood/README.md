@@ -92,7 +92,9 @@ curl -s http://127.0.0.1:8080/v1/chat/completions \
   -d '{"model":"colibri-blood","messages":[{"role":"user","content":"Bonjour !"}],"max_tokens":32,"temperature":0}'
 ```
 
-Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `POST /v1/completions` et `POST /v1/chat/completions`. Il conserve les poids et réinitialise le contexte à chaque requête. Le client renvoie l’historique des messages texte. Un premier message système éventuel est intégré au début du premier message utilisateur. Le serveur fournit un sous-ensemble de l’API OpenAI, sans authentification ni TLS, réservé à la boucle locale. Il répond en une fois, avec `stream=false` et `n=1`. Les GGUF acceptent aussi `temperature`, `top_k`, `top_p` et `seed`. Voir les [routes compatibles avec llama.cpp](LLAMA.md). La taille maximale du corps JSON est de 128 Kio. Les requêtes avec `Origin` ou un corps découpé en blocs sont refusées.
+Le serveur écoute sur `127.0.0.1` et propose `GET /health`, `GET /v1/models`, `POST /v1/completions` et `POST /v1/chat/completions`. Il conserve les poids et réinitialise le contexte à chaque requête. Le client renvoie l’historique des messages texte. Le serveur fournit un sous-ensemble de l’API OpenAI, sans authentification ni TLS, réservé à la boucle locale. Il répond en une fois, avec `stream=false` et `n=1`. Les GGUF acceptent aussi `temperature`, `top_k`, `top_p` et `seed`. Voir les [routes compatibles avec llama.cpp](LLAMA.md). La taille maximale du corps JSON est de 128 Kio. Les requêtes avec `Origin` ou un corps découpé en blocs sont refusées.
+
+Avec les [gabarits texte Qwen pris en charge](LLAMA.md#conversations-qwen), le serveur conserve séparément le message système et les tours de dialogue. Sur Qwen3 et Qwen3.5, ajoute `"chat_template_kwargs":{"enable_thinking":false}` au corps JSON pour demander une réponse directe. Sinon, le modèle peut consacrer les premiers tokens à son raisonnement et renvoyer un champ `content` encore vide. Pour les autres gabarits, le premier message utilisateur inclut les instructions système éventuelles.
 
 ## Mémoire et débit
 

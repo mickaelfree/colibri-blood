@@ -96,13 +96,18 @@ priv fn check_prompt(c: Config, ids: [u64], count: u64, position: u64) fails { P
 
 priv fn prefill(mut m: Model, files: [std.ReadMap], ids: [u64]) -> u64
     needs { Gpu, std.tasks.Tasks } fails { Problem } {
-    let limit=start_prompt(mut m,ids.len())
-    if !m.tensor { return prompt_segment(mut m,files,limit,ids,true)? }
-    let at: u64=0
     let tail=checkpoint_tail(m.config.arch=="qwen35",ids.len())
+    prefill_window(mut m, files, ids, tail, true)?
+}
+
+priv fn prefill_window(mut m: Model, files: [std.ReadMap], ids: [u64], tail: u64, predict: bool) -> u64
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let limit=start_prompt(mut m,ids.len(),tail)
+    if !m.tensor { return prompt_segment(mut m,files,limit,ids,predict)? }
+    let at: u64=0
     while at<ids.len() {
         let stop=prompt_range(0,ids.len(),tail,at).end
-        let next=prompt_segment(mut m,files,limit,ids[at..stop],stop==ids.len())?
+        let next=prompt_segment(mut m,files,limit,ids[at..stop],predict && stop==ids.len())?
         if stop==ids.len() { return next }
         at=stop
     }

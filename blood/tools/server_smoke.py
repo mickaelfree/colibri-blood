@@ -1,11 +1,11 @@
 """Local API tests against a supplied Colibri Blood executable and model."""
-from pathlib import Path
 import argparse
 import http.client
 import json
 import socket
 import subprocess
 import time
+from pathlib import Path
 
 
 def check(binary, model, backend, llama=False):
@@ -65,9 +65,13 @@ def check(binary, model, backend, llama=False):
             assert "error" in call("/health", None, 400, Origin="http://example.org")
             assert "error" in call("/health", None, 400, Host="example.org")
             data = {"messages": [{"role": "user", "content": "Quelle est la capitale de la France ?"}],
-                    "temperature": 0, "max_tokens": 9}
+                    "temperature": 0, "max_tokens": 9,
+                    "chat_template_kwargs": {"enable_thinking": False}}
             first = call(chat, data)["choices"][0]["message"]
             assert first["role"] == "assistant" and first["content"]
+            thinking = call(chat, dict(data, chat_template_kwargs={"enable_thinking": True}))
+            message = thinking["choices"][0]["message"]
+            assert message["role"] == "assistant" and (message["content"] or message.get("reasoning_content"))
             other = call("/v1/completions", {"prompt": "Bonjour", "max_tokens": 2})
             assert other["usage"]["completion_tokens"] <= 2
             assert call(chat, data)["choices"][0]["message"] == first

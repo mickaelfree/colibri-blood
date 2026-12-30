@@ -32,12 +32,18 @@ llama-blood 0.6  /  local GGUF text generation
 """
 
 priv fn detokenize(t: Tokenizer, c: Config, ids: [u64]) -> str fails { Problem } {
+    decoded_text(t, c, ids, false)?
+}
+
+priv fn decoded_text(t: Tokenizer, c: Config, ids: [u64], render_special: bool) -> str fails { Problem } {
     let bytes: Vec<u8> = []
     for i in 0..ids.len() {
         let id = ids[i]
         if id >= t.pieces.len() { fail Problem { message: "invalid token $id" } }
-        if i == 0 && c.bos == .Some(id) { continue }
-        if c.eos == .Some(id) { continue }
+        if !render_special {
+            if i == 0 && c.bos == .Some(id) { continue }
+            if c.eos == .Some(id) { continue }
+        }
         if bytes.len() + t.pieces[id].len() > 4194304 { fail Problem { message: "decoded text too long" } }
         bytes.append_copy(t.pieces[id])
     }

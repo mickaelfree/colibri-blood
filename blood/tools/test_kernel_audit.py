@@ -11,6 +11,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import qwen_chat
 import qwen_text
 from kernel_contexts import ARCHIVE, graph_reference, read_contexts
 from kernel_replay import DEVICES, ENGINES, MODELS, REFS, prefix, read_runs
@@ -85,6 +86,30 @@ class CorruptionTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.csv = Path(folder.name) / "measurements.csv"
         shutil.copyfile(CSV.with_suffix(".tokens.json"), self.csv.with_suffix(".tokens.json"))
+
+    def test_chat_comparison_rejects_missing_duplicate_and_different_results(self):
+        args = SimpleNamespace(q3=Path("qwen.gguf"))
+        results = [(("special", i, flag), ([i], text))
+                   for i, text in enumerate(qwen_chat.SPECIAL) for flag in (False, True)]
+        results += [(("template", i, flag), (str(i), [i]))
+                    for i in range(len(qwen_chat.HISTORY)) for flag in (None, False, True)]
+        results += [((route, i, flag), str(i)) for i, flag in qwen_chat.GENERATE
+                    for route in ("chat", "completion")]
+        self.assertEqual(len(results), 75)
+        changed = list(results)
+        changed[-1] = (changed[-1][0], "different token")
+        for index in (1, 2):
+            for bad, why in ((results[:-1], "incomplete"), (results + results[:1], "duplicate"),
+                             (changed, "mismatch")):
+                answers = [results] * 3
+                answers[index] = bad
+                with (
+                    self.subTest(index=index, reason=why),
+                    patch.object(qwen_chat, "serve", return_value=nullcontext(1234)),
+                    patch.object(qwen_chat, "responses", side_effect=answers),
+                    self.assertRaisesRegex(ValueError, why),
+                ):
+                    qwen_chat.compare(args, "q3", "cuda", self.csv.parent)
 
     def test_raw_text_checks_both_tokenization_and_generation_in_each_mode(self):
         args = SimpleNamespace(q3=Path("qwen.gguf"))

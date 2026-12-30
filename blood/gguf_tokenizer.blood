@@ -5,6 +5,7 @@ priv enum GgSplit { Gpt2, Qwen, Qwen35, Llama3, Tekken, SentencePiece }
 
 priv struct GgEncoding {
     zephyr: bool = false,
+    qwen: Option<QwenChat> = .None,
     split: GgSplit, prefix: bool, upper: Vec<u32>, both: Vec<u32>, marks: Vec<u32> = [],
     ids: Map<str, u64>, scores: Vec<f32>, extras: Vec<Vec<u64>>
 }
@@ -113,6 +114,7 @@ priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.js
     let template = g.strings.get("tokenizer.chat_template") ?? ""
     let zephyr = g.arch == "llama" && template.contains("<|user|>") && template.contains("<|assistant|>")
     let spec = GgEncoding { split, zephyr, prefix: g.flags.get("tokenizer.ggml.add_space_prefix") ?? sp,
+        qwen: qwen_chat_profile(g.arch, template),
         upper: [], both: [], ids: Map.new(), scores: [], extras: move extras }
     if split == .Tekken {
         spec.upper = std.json.decode(TEKKEN_UPPER)?
@@ -133,7 +135,7 @@ priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.js
 
 // Keep control and user-defined symbols atomic. The first-byte index
 // avoids scanning thousands of reserved symbols at every character.
-priv fn gg_encode(t: Tokenizer, spec: GgEncoding, text: str) -> Vec<u64> fails { Problem } {
+priv fn gg_encode(t: Tokenizer, spec: GgEncoding, text: str, parse_special: bool) -> Vec<u64> fails { Problem } {
     let out: Vec<u64> = []
     let start: u64 = 0
     let at: u64 = 0
@@ -142,6 +144,7 @@ priv fn gg_encode(t: Tokenizer, spec: GgEncoding, text: str) -> Vec<u64> fails {
         let id: u64 = 0
         for index in spec.extras[text.byte(at).to_u64()] {
             let extra = t.added[index]
+            if extra.special && !parse_special { continue }
             if extra.text.len() > n && text[at..].starts_with(extra.text) {
                 id = extra.id
                 n = extra.text.len()
