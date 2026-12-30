@@ -31,6 +31,15 @@ static void expect(const char *text, const int *want, int nwant){
 }
 #define EXPECT(text, ...) do { int w[] = {__VA_ARGS__}; expect(text, w, (int)(sizeof w / sizeof w[0])); } while (0)
 
+/* Pin the first regex piece before BPE, so the test needs no model vocabulary. */
+static void expect_piece(const char *text, const char *want){
+    int end = pretok_end(text, 0, (int)strlen(text));
+    if (end != (int)strlen(want) || memcmp(text, want, strlen(want))) {
+        printf("FAIL: first piece of '%s' was '%.*s', expected '%s'\n", text, end, text, want);
+        g_fails++;
+    }
+}
+
 int main(void){
     /* Byte-level BPE vocabulary: printable ASCII maps to itself, U+0120 (\xC4\xA0)
      * is the space, U+010A (\xC4\x8A) the newline. One merge, the repeated space,
@@ -75,7 +84,26 @@ int main(void){
     /* the special spelled out as ordinary text is NOT the special: it must stay text */
     EXPECT("<|im_en", 2, 3, 4, 5, 13, 14, 15);
 
+    /* qwen2 (including Qwen3) splits before combining marks. qwen35
+     * includes them in letter runs and excludes them from punctuation. */
+    set_gguf_pretok("qwen2");
+    expect_piece("สวัสดีค่ะ", "สว");
+    expect_piece("مَرْ", "م");
+    expect_piece("x\u0301y", "x");
+    expect_piece("!❤\uFE0F", "!❤\uFE0F");
+    expect_piece("५६", "५");
+    expect_piece("!\xC2\x85", "!");  /* U+0085, NEXT LINE */
+    set_gguf_pretok("qwen35");
+    expect_piece("สวัสดีค่ะ", "สวัสดีค่ะ");
+    expect_piece("x\u0301y", "x\u0301y");
+    expect_piece("x\u093F\u20DDy", "x\u093F\u20DDy");  /* Mc, Me */
+    expect_piece("!❤\uFE0F", "!❤");
+    expect_piece("x\U0002EBF0", "x\U0002EBF0");
+    expect_piece("'ſa", "'ſ");
+    set_gguf_pretok(NULL);
+    expect_piece("!❤\uFE0F", "!❤\uFE0F");
+
     if (g_fails) { printf("test_qwen36_tokenizer: %d failure(s)\n", g_fails); return 1; }
-    printf("OK test_qwen36_tokenizer: added tokens split before the pre-tokenizer (#1653)\n");
+    printf("OK test_qwen36_tokenizer: added tokens (#1653) and GGUF Qwen splits\n");
     return 0;
 }

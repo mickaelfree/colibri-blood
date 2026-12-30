@@ -111,7 +111,8 @@ static int q36_cache_target(void) {
 #include "decode_batch.h" /* ColiSubmit + coli_submit_ext: le chiavi key=value di SUBMIT */
 #include "serve_codec.h"  /* the request frames, as the sibling engines read them */
 #include "json.h"   /* tokenizer.json parsing (reuse minimal parser) */
-#include "tok_unicode.h"        /* is_S/is_L/is_N: the exact pre-tokenizer classes (Clef) */
+#include "tok_unicode.h"        /* is_S/is_L/is_N: the exact pre-tokenizer classes */
+#include "tok_unicode_deepseek.h" /* is_Mk: Unicode marks (Qwen3.5) */
 #include "tok_unicode_o200k.h"  /* is_U/is_X: the case classes of o200k's letter rules (Flint) */
 #include "tok_unicode_flint.h"  /* is_PS: [\p{P}\p{S}] (Flint) */
 #include "qwen38_nfc.h"         /* NFC, the tokenizer.json normalizer (Clef) */
@@ -329,16 +330,20 @@ enum { U_W=0, U_L=1, U_M=2, U_N=3, U_P=4, U_O=5 };
  * and transformers' Qwen2Tokenizer apply, `[^\r\n\p{L}\p{N}]?\p{L}+` and
  * ` ?[^\s\p{L}\p{N}]+[\r\n]*`: a combining mark is not part of a letter run there
  * (measured: "x" U+0303 U+0304 "y" is three pieces), so it is classed with
- * punctuation and U_M never comes out. The ranges below are the original
- * approximation, kept for every other checkpoint so their ids do not move. */
+ * punctuation and U_M never comes out. */
 static int g_tok_exact = 0;
+/* A GGUF's qwen2 and qwen35 splits use Unicode classes without Clef's NFC.
+ * Only qwen35 includes \p{M} in letter runs and excludes it from punctuation. */
+static enum { QPRE_NONE, QPRE_QWEN2, QPRE_QWEN35 } g_qwen_pre;
 #ifndef QWEN36_NO_MAIN
 static int g_clef = 0;        /* a Clef decision head is loaded (DECIDE answered) */
 #endif
 static int uclass(unsigned cp){
-    if (g_tok_exact) {
+    if (g_tok_exact || (g_qwen_pre != QPRE_NONE && cp >= 0x80)) {
         if (is_S(cp)) return U_W;
         if (is_L(cp)) return U_L;
+        if (g_qwen_pre != QPRE_NONE && cp >= 0x2EBF0 && cp <= 0x2EE5D) return U_L; /* CJK Extension I, Unicode 15.1 */
+        if (g_qwen_pre == QPRE_QWEN35 && is_Mk(cp)) return U_L;
         if (is_N(cp)) return U_N;
         return U_P;
     }
@@ -443,6 +448,8 @@ static int try_special(const char *s,int i,int n,int *id_out){
 static int g_pretok_d3 = 0;
 static int pretok_end(const char *s,int i,int n){
     if (s[i]=='\''){
+        /* U+017F (long s) case-folds to s in the contraction rule. */
+        if (g_qwen_pre != QPRE_NONE && n-i >= 3 && !memcmp(s+i+1, "\xC5\xBF", 2)) return i+3;
         const char *cands[]={"ll","ve","re","s","t","m","d"}; int clen[]={2,2,2,1,1,1,1};
         int best=0;
         for(int c=0;c<7;c++){ int L=clen[c]; if(i+1+L>n) continue; int ok=1; for(int k=0;k<L;k++){ char a=(char)tolower((unsigned char)s[i+1+k]); if(a!=cands[c][k]){ok=0;break;} } if(ok&&L>best)best=L; }
@@ -711,6 +718,7 @@ static void load_tokenizer(const char *path){
     jval *vocab = json_get(model, "vocab");
     if (!vocab) vocab = json_get(model, "tokens");
     if (!vocab) { fprintf(stderr, "[tok] no model.vocab/tokens in %s\n", path); free(buf); return; }
+    g_qwen_pre = QPRE_NONE;
     jval *adds = json_get(root, "added_tokens");
     {   /* Flint's pre-tokenizer: a Split of \p{N}{1,3} first, and the punctuation class later */
         jval *pt = json_get(root, "pre_tokenizer"), *seq = pt ? json_get(pt, "pretokenizers") : NULL;
@@ -829,6 +837,16 @@ static void load_tokenizer(const char *path){
     free(buf);
 }
 
+static void set_gguf_pretok(const char *pre){
+    g_qwen_pre = pre && !strcmp(pre, "qwen2")  ? QPRE_QWEN2 :
+                 pre && !strcmp(pre, "qwen35") ? QPRE_QWEN35 : QPRE_NONE;
+    g_pretok_flint = pre && !strcmp(pre, "flint");
+    g_pretok_o200k = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));
+    g_pretok_d3 = pre && !strcmp(pre, "lfm2");   /* LFM3: digits by three */
+    /* Whole pieces first for tiktoken, LFM3 and Qwen4. */
+    g_ignore_merges = g_pretok_o200k || g_pretok_d3 || (pre && !strcmp(pre, "qwen4"));
+}
+
 /* The tokenizer a GGUF carries (tokenizer.ggml.tokens / merges / token_type),
  * into the same tables load_tokenizer builds from tokenizer.json. token_type 3
  * (CONTROL) is what HF calls a special added token: no decode piece, split out
@@ -845,11 +863,7 @@ static int load_tokenizer_gguf(const gguf_ctx *g){
     if (model && strcmp(model, "gpt2")) {
         fprintf(stderr, "[tok] GGUF tokenizer model is '%s', not byte-level BPE (gpt2): refusing\n", model); return -1;
     }
-    const char *pre = gguf_get_str(g, "tokenizer.ggml.pre");
-    g_pretok_flint = pre && !strcmp(pre, "flint");
-    g_pretok_o200k = g_ignore_merges = pre && (!strcmp(pre, "gpt-4o") || !strcmp(pre, "llama4"));   /* tiktoken's split and rule */
-    if (pre && !strcmp(pre, "lfm2")) g_pretok_d3 = g_ignore_merges = 1;   /* LFM3: digits by three, whole pieces first */
-    if (pre && !strcmp(pre, "qwen4")) g_ignore_merges = 1;   /* Qwen4: Qwen3.5's split, tiktoken-encoded (whole pieces first) */
+    set_gguf_pretok(gguf_get_str(g, "tokenizer.ggml.pre"));
     int n = (int)tk->n;
     const int32_t *types = (ty && ty->type == GGUF_T_ARRAY && (ty->atype == GGUF_T_I32 || ty->atype == GGUF_T_U32) && ty->n == tk->n)
                            ? (const int32_t *)ty->arr : NULL;
