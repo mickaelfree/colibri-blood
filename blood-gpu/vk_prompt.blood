@@ -107,13 +107,14 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
         let total: HalfTile = Spv.accum16(0.0)
         let upper: HalfTile = Spv.accum16(0.0)
         let stop: u32 = uint_min(first+step,p.d)
+        // Every segment starts at the boundary of a 256-value block.
         let kk: u32 = first
         while kk<stop {
             for part in 0..8u32 {
                 let k: u32 = kk+part*32
                 let low: RightTile = Spv.right(0.0)
                 let high: RightTile = Spv.right(0.0)
-                let base: u32 = p.a+(row+i)*stride+k/256*pitch
+                let base: u32 = p.a+(row+i)*stride+kk/256*pitch
                 let sub: u32 = part
                 let side: u32 = pick(q6,sub/4,sub/2%2)
                 let field: u32 = pick(q6,part%4,sub%2+sub/4*2)
@@ -137,15 +138,24 @@ pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
                     if q8 {
                         value = signed_byte(Warp.byte_at(w,base+2+at))*scale
                     } else {
-                        let quad: u32 = pick(q5,at%16/2,at/4)
-                        let h: u32 = side*8+pick(q6,quad,quad%2*4+quad/2)
-                        let ix: u32 = field*4+pick(q5,at%2+u/4*2,at%4)
+                        let h: u32 = side*8+vk_mm_column(t.kind,j,u)
+                        let offset: u32 = vk_mm_offset(t.kind,j,u)
+                        let ix: u32 = field*4+offset
                         if q6 {
-                            let q: f32 = vk_six(w[base+2*h],w[base+2*h+1],w[base+32+h],ix)
-                            let factor: f32 = signed_byte((w[meta+h/4]>>(8*field))&255)
+                            // Constant bit positions let the compiler remove unused Q6 fields.
+                            let lo: u32 = w[base+2*h]
+                            let mid: u32 = w[base+2*h+1]
+                            let hi: u32 = w[base+32+h]
+                            let x: f32 = vk_six(lo,mid,hi,field*4+u%2)
+                            let y: f32 = vk_six(lo,mid,hi,field*4+u%2+2)
+                            let q: f32 = x
+                            if j%2!=0 {
+                                q = y
+                            }
+                            let factor: f32 = signed_byte((w[meta+side*2+u/4]>>(8*field))&255)
                             value = Spv.mul16(scale*factor,q)
                         } else {
-                            let val: u32 = (w[base+2*h+ix/8]>>(ix%8*4))&15
+                            let val: u32 = (w[base+2*h+field/2]>>(field%2*16+offset*4))&15
                             if q5 {
                                 val |= ((w[base+32+h/2]>>(16*(h%2)+ix))&1)<<4
                             }

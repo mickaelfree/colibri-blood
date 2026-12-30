@@ -79,3 +79,35 @@ test "the fast Q4 unpacker preserves all 65536 possible fields" {
         }
     }
 }
+
+test "Vulkan prompt lanes address all packed K fields exactly once" {
+    for k in 19..22 {
+        let q5=k==20
+        let q6=k==21
+        let seen=Vec.filled<bool>(256,false)
+        for part in 0..8 {
+            let side=if q6 {part/4} else {part/2%2}
+            let field=if q6 {part%4} else {part%2+part/4*2}
+            for lane in 0..4 {
+                for item in 0..8 {
+                    let j=lane.to_u32()
+                    let u=item.to_u32()
+                    let col=vk_mm_column(k.to_u32(),j,u).to_u64()
+                    let off=vk_mm_offset(k.to_u32(),j,u).to_u64()
+                    let at=lane*2+item%2+item/2*8
+                    let quad=if q5 {at%16/2} else {at/4}
+                    assert col==(if q6 {quad} else {quad%2*4+quad/2})
+                    assert off==(if q5 {at%2+item/4*2} else {at%4})
+                    let word=side*8+col
+                    let slot=field*4+off
+                    let index=word*16+slot
+                    assert index<256 && !seen[index]
+                    seen[index]=true
+                    if q6 { assert word/4==side*2+item/4 }
+                    else { assert slot/8==field/2 && slot%8*4==field%2*16+off*4 }
+                }
+            }
+        }
+        for found in seen { assert found }
+    }
+}

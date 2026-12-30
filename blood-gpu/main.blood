@@ -143,6 +143,8 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
 // slot-addressing assumptions used by the target programs.
 priv fn check_host() {
     assert expand_nibbles(4660)==16909060
+    assert vk_mm_column(20,3,7)==7 && vk_mm_offset(20,3,7)==3
+    assert vk_mm_column(21,1,6)==6 && vk_mm_offset(21,1,6)==2
     assert vk_index(0)==0 && vk_index(16)==2 && vk_index(31)==31
     assert word(bits(1065353216)) == 1065353216 && invalid(bits(2139095040))
     assert signed_byte(128) == -128.0 && signed_byte(255) == -1.0

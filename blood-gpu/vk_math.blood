@@ -48,3 +48,15 @@ pub fn expand_nibbles(x: u32) -> u32 {
     let bytes: u32 = (x|(x<<8))&16711935
     return (bytes|(bytes<<4))&252645135
 }
+
+// Four lanes cover one weight row in each 16x8 cooperative tile.
+// Keep the field within a word separate from its word address so
+// consecutive quantization groups can reuse the same loads.
+pub fn vk_mm_column(kind: u32, j: u32, u: u32) -> u32 {
+    let col: u32 = pick(kind==20,j%2*4+j/2+u/2%2*2,j/2*4+u/2)
+    return pick(kind==21,j/2+u/2*2,col)
+}
+
+pub fn vk_mm_offset(kind: u32, j: u32, u: u32) -> u32 {
+    return pick(kind==20,u/4,j%2)*2+u%2
+}
