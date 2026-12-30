@@ -1,0 +1,70 @@
+namespace kernels
+
+pub fn octet_sum(x: f32) -> f32 needs { Tile } {
+    let s: f32 = x
+    s += Tile.shuffle(s,4)
+    s += Tile.shuffle(s,2)
+    s += Tile.shuffle(s,1)
+    return s
+}
+
+pub fn square_norm_128(mut sh: [f32], tid: u32, x: f32) -> f32 needs { Warp } {
+    sh[tid] = x
+    Warp.sync()
+    let k: u32 = tid%32*4
+    let a: f32 = sh[k]
+    let b: f32 = sh[k+1]
+    let c: f32 = sh[k+2]
+    let d: f32 = sh[k+3]
+    return Warp.sum(a*a+b*b+c*c+d*d)
+}
+
+// Each 128-value chunk keeps a layout for the 4/5-bit dot, one for
+// the 6-bit dot and a linear copy for Q8_0. All three fit in the
+// outgoing FP32 buffer. Large prompt tiles additionally use p.j, the
+// classifier workspace, which is idle until the last layer.
+pub fn store_group(mut v: [f32], base: u32, table: u32, slot: u32, ix: u32, data: u32, d: f32, total: f32) needs { Tile } {
+    let g: u32 = ix%128/32
+    let j: u32 = ix%32/4
+    let at: u32 = base+ix/128*128
+    v[at+96+8*g+j] = bits(data)
+    v[at+g/2*16+(j%4)*4+g%2*2+j/4] = bits(data)
+    v[at+64+g%2*16+j/2*4+g/2*2+j%2] = bits(data)
+    if j == 0 {
+        v[at+32+g] = Tile.round_half(d)
+        v[at+36+g] = d
+    }
+    if table != 0 {
+        let start: u32 = table+ix/256*2560
+        let h: u32 = ix%256/32
+        v[start+h/2*512+slot*16+4*(j%4)+h%2*2+j/4] = bits(data)
+        if j == 0 {
+            v[start+2048+h*32+slot] = bits(Tile.pair(d,d*total))
+            v[start+2304+h*32+slot] = d
+        }
+    }
+}
+
+pub fn quantize(mut v: [f32], base: u32, table: u32, slot: u32, ix: u32, x: f32) needs { Warp, Tile } {
+    let lane: u32 = ix%32
+    let peak: f32 = Warp.maximum(std.f32.abs(x))
+    let scale: f32 = 0.0
+    let value: u32 = 0
+    if peak>0.0 {
+        if table != 0 {
+            let inv: f32 = 127.0/peak
+            value = Tile.round_byte(x*inv)
+            scale = 1.0/inv
+        } else {
+            scale = peak/127.0
+            value = Tile.round_byte(x/scale)
+        }
+    }
+    let data: u32 = (value&255)<<((lane%4)*8)
+    data |= Warp.shuffle(data,1)
+    data |= Warp.shuffle(data,2)
+    let total: f32 = Warp.sum(signed_byte(value&255))
+    if lane%4==0 {
+        store_group(mut v,base,table,slot,ix,data,scale,total)
+    }
+}

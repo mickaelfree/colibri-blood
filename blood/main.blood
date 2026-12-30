@@ -1,7 +1,7 @@
 namespace colibri
 
 priv const HELP: str = """
-Colibri Blood 0.5  /  CPU, CUDA, Vulkan
+Colibri Blood 0.6  /  CPU, CUDA, Vulkan
   colibri-blood convert HF_MODEL NEW_DIRECTORY
   colibri-blood info MODEL
   colibri-blood encode MODEL "text"
@@ -15,7 +15,7 @@ Colibri Blood 0.5  /  CPU, CUDA, Vulkan
 MODEL is a directory of Colibri int8 OLMoE safetensors or a .gguf file (first shard for split models).
 --gpu-mib N sets the GGUF weight residency cutoff (default 2560 MiB).
 GGUF --graph auto|on|off selects resident GPU execution for supported dense Qwen and Llama models.
-Use --batch 1 to disable four-token prefill and verified prompt lookup on GPU graphs.
+Use --batch 1 to disable verified prompt lookup and four-row tails. Large prompt tiles remain active.
 GGUF sampling: --temp T --top-k K --top-p P --seed S. Temperature 0 selects greedy decoding.
 Select --backend cpu|cuda|vulkan. Default 64 tokens and 4 cached experts per layer.
 In chat, use /reset to forget the conversation and /quit to exit.
@@ -96,11 +96,31 @@ priv fn check_prompt(c: Config, ids: [u64], count: u64, position: u64) fails { P
 
 priv fn prefill(mut m: Model, files: [std.ReadMap], ids: [u64]) -> u64
     needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    let limit=start_prompt(mut m,ids.len())
+    if !m.tensor { return prompt_segment(mut m,files,limit,ids,true)? }
+    let at: u64=0
+    let tail=checkpoint_tail(m.config.arch=="qwen35",ids.len())
+    while at<ids.len() {
+        let stop=prompt_range(0,ids.len(),tail,at).end
+        let next=prompt_segment(mut m,files,limit,ids[at..stop],stop==ids.len())?
+        if stop==ids.len() { return next }
+        at=stop
+    }
+    fail Problem { message: "empty prefill" }
+}
+
+priv fn prompt_segment(mut m: Model, files: [std.ReadMap], limit: u64, ids: [u64], predict: bool) -> u64
+    needs { Gpu, std.tasks.Tasks } fails { Problem } {
+    // Tiled prompt multiplication is independent of draft width.
+    // --batch 1 still issues just one decode and never looks ahead.
+    if m.tensor && greedy(m.gg[0].sampling) && ids.len()>limit {
+        return tensor_prompt(mut m,files,ids,predict)?
+    }
     let next: u64 = 0
     let i: u64 = 0
     if m.batch {
         while i + 4 <= ids.len() {
-            let answers = gpu_four(m, files, ids[i..i+4], i + 4 == ids.len())?
+            let answers = gpu_four(m, files, ids[i..i+4], predict && i + 4 == ids.len())?
             m.position += 4
             i += 4
             next = answers[3]
@@ -111,13 +131,13 @@ priv fn prefill(mut m: Model, files: [std.ReadMap], ids: [u64]) -> u64
         if tail >= 2 && m.position+4 <= m.config.limit {
             let last = ids[ids.len()-1]
             let padded: [u64;4] = [ids[i],ids[i+1],last,last]
-            let answers = gpu_four(m, files, padded, true)?
+            let answers = gpu_four(m, files, padded, predict)?
             m.position += tail
             return answers[tail-1]
         }
     }
     while i < ids.len() {
-        next = forward(mut m, files, ids[i], i + 1 == ids.len())?
+        next = forward(mut m, files, ids[i], predict && i + 1 == ids.len())?
         i += 1
     }
     next
@@ -282,16 +302,20 @@ priv fn run_gg(args: Vec<str>, start: u64) -> u8
     if settings.graph == "on" && device == 0 { fail Problem { message: "--graph on requires cuda or vulkan" } }
     if device != 0 && settings.graph != "off" {
         let active = true
-        upload_program(m.gg[0], c, files, device) catch {
+        m.tensor = upload_program(m.gg[0], c, files, device) catch {
             Problem { message } => {
                 if settings.graph == "on" { fail Problem { message } }
                 if settings.stats { std.sys.Stdio.eprintln("Using separate GPU projections: $message") }
                 active = false
+                false
             }
         }
         m.batch = active && settings.batch && greedy(settings.sampling)
         m.gg[0].graph = active
-        if active && settings.stats { std.sys.Stdio.eprintln("Resident GPU graph: ${settings.backend} ${c.arch}") }
+        if active && settings.stats {
+            let path=if !m.tensor { "general" } else if settings.backend=="cuda" { "mma" } else { "cooperative" }
+            std.sys.Stdio.eprintln("Resident GPU graph: ${settings.backend} ${c.arch} ($path)")
+        }
     }
     if command == "verify" || command == "ids" {
         return numeric(command, args[2], mut m, files, settings)?

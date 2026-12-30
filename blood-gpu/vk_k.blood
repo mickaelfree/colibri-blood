@@ -1,0 +1,389 @@
+namespace kernels
+
+// Half a subgroup packs one block. Each lane owns 16 quantized
+// coefficients and two words of low bits. Q6 uses three words of five
+// signed fields with the six bits of the final field in their high ends.
+pub fn vk_pack(p: Op, t: Thread, mut w: [u32]) needs { Warp } {
+    let row: u32 = t.group*4+t.warp
+    let h: u32 = t.lane
+    if row>=p.d || h>=16 {
+        return
+    }
+    let q6: bool = p.c==14
+    let q5: bool = p.c==13
+    let stride: u32 = pick(q6,210,pick(q5,176,144))
+    let words: u32 = pick(q6,56,pick(q5,48,40))
+    let src: u32 = p.a*4+row*stride
+    let dst: u32 = p.b+row*words
+    let side: u32 = h/8
+    let col: u32 = h%8
+    let at: u32 = pick(q6,col,col%4*2+col/4)*pick(q5,2,4)
+    let low: u32 = 0
+    let mid: u32 = 0
+    let high: u32 = 0
+    let scales: u32 = 0
+    let offsets: u32 = 0
+    for j in 0..4u32 {
+        let g: u32 = pick(q6,side*4+j,side*2+j%2+j/2*4)
+        if q6 {
+            scales |= Warp.byte_at(w,src+192+2*g+at/16)<<(8*j)
+        } else {
+            let a: u32 = Warp.byte_at(w,src+4+g%4)
+            let b: u32 = Warp.byte_at(w,src+8+g%4)
+            let c: u32 = Warp.byte_at(w,src+12+g%4)
+            scales |= pick(g<4,a&63,(c&15)|((a>>6)<<4))<<(8*j)
+            offsets |= pick(g<4,b&63,(c>>4)|((b>>6)<<4))<<(8*j)
+        }
+        for i in 0..4u32 {
+            let z: u32 = j*4+i
+            let l: u32 = at+pick(q5,i%2+i/2*16,i)
+            if q6 {
+                let lo: u32 = (Warp.byte_at(w,src+side*64+g%2*32+l)>>(g/2%2*4))&15
+                let hi: u32 = (Warp.byte_at(w,src+128+side*32+l)>>(g%4*2))&3
+                let val: u32 = lo|(hi<<4)
+                let code: u32 = (val^32)<<(z%5*6)
+                if z<5 {
+                    low |= code
+                } else if z<10 {
+                    mid |= code
+                } else if z<15 {
+                    high |= code
+                } else {
+                    low |= val<<30
+                    mid |= (val>>2)<<30
+                    high |= (val>>4)<<30
+                }
+            } else {
+                let lo: u32 = (Warp.byte_at(w,src+stride-128+g/2*32+l)>>(g%2*4))&15
+                if q5 {
+                    high |= ((Warp.byte_at(w,src+16+l)>>g)&1)<<z
+                }
+                if z<8 {
+                    low |= lo<<(4*z)
+                } else {
+                    mid |= lo<<(4*(z%8))
+                }
+            }
+        }
+    }
+    w[dst+h*2] = low
+    w[dst+h*2+1] = mid
+    let meta: u32 = dst+words-8
+    if q6 {
+        w[dst+32+h] = high
+        if h%4==0 {
+            w[meta+h/4] = scales
+            w[meta+4+h/4] = Warp.byte_at(w,src+208)|(Warp.byte_at(w,src+209)<<8)
+        }
+    } else {
+        if q5 {
+            let other: u32 = Warp.shuffle(high,1)
+            if h%2==0 {
+                w[dst+32+h/2] = high|(other<<16)
+            }
+        }
+        if col==0 {
+            w[meta+side] = scales
+            w[meta+2+side] = offsets
+        }
+        if h<4 {
+            w[meta+4+h] = w[src/4]
+        }
+    }
+}
+
+// One, two or four subgroups per row. All versions reduce the same
+// 16-element lane fragments as the corresponding Vulkan dot product.
+// Kinds 60 and 61 share a permuted Q5 activation computed by the norm.
+pub fn vk_vector(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Tile, Spv } {
+    let cached: bool = t.kind>=60
+    let narrow: bool = (t.kind>=47 && t.kind<=52) || t.kind==61
+    let one: bool = t.kind>=32 && t.kind<=37
+    let variant: u32 = (t.kind-26)%6
+    if narrow {
+        variant = t.kind-47
+    }
+    if cached {
+        variant = 4
+    }
+    let slots: u32 = pick(variant>=3,4,1)
+    let q6: bool = variant%3==2
+    let q5: bool = variant%3==1
+    let width: u32 = pick(q6,56,pick(q5,48,40))
+    let warps: u32 = pick(one,1,pick(narrow,2,4))
+    let tiles: u32 = pick(one,4,1)
+    let rows: u32 = pick(one && slots==1 && q6,1,2)
+    let tile: u32 = t.warp/warps
+    let row: u32 = (t.group*tiles+tile)*rows
+    if row>=p.e {
+        return
+    }
+    let h: u32 = t.lane%16
+    let col: u32 = h%8
+    let side: u32 = h/8
+    let coord: u32 = pick(q6,col,col%4*2+col/4)
+    let blocks: u32 = pick(narrow,4,p.d/256)
+    let base_x: u32 = p.b+coord*pick(q5,2,4)+side*pick(q6,128,64)
+    if cached {
+        base_x = p.j+side*64+col*4
+    }
+    let start: u32 = p.a+row*(blocks*width)
+    let sums: [f32;8] = [0.0;8]
+    let block: u32 = t.warp%warps*2+t.lane/16
+    while block<blocks {
+        let data: [Quad;16] = [Spv.vec(0.0,0.0,0.0,0.0);16]
+        for b in 0..slots {
+            let at: u32 = base_x+block*256+b*p.n
+            for j in 0..4u32 {
+                let ix: u32 = at+pick(q6,j*32,j/2*128+j%2*32)
+                if q5 && !cached {
+                    data[b*4+j] = Spv.pairs(v,ix)
+                } else {
+                    data[b*4+j] = Warp.quad(v,ix)
+                }
+            }
+        }
+        for r in 0..rows {
+            let base: u32 = start+(block+blocks*r)*width
+            let pair: Words = Tile.words(w,base+2*h)
+            let high: u32 = 0
+            let meta: u32 = base+width-8
+            let scales: u32 = w[meta+side]
+            let offsets: u32 = w[meta+2+side]
+            let factors: u32 = w[meta+4+h/4]
+            if q6 {
+                high = w[base+32+h]
+                scales = w[meta+h/4]
+            } else if q5 {
+                high = w[base+32+h/2]>>(16*(h%2))
+            }
+            let wt: [f32;16] = [0.0;16]
+            for z in 0..16u32 {
+                if q6 {
+                    wt[z] = vk_six(pair.x,pair.y,high,z)
+                } else {
+                    let val: u32 = (pick(z<8,pair.x,pair.y)>>(z%8*4))&15
+                    if q5 {
+                        val |= ((high>>z)&1)<<4
+                    }
+                    wt[z] = fp(val)
+                }
+            }
+            for b in 0..slots {
+                let total: f32 = 0.0
+                let low: f32 = 0.0
+                for u in 0..4u32 {
+                    let j: u32 = 3-u
+                    let x: Quad = data[b*4+j]
+                    let sc: u32 = (scales>>(j*8))&255
+                    let scale: f32 = choose_real(q6,signed_byte(sc),fp(sc))
+                    let part: f32 = 0.0
+                    for y in 0..4u32 {
+                        let i: u32 = pick(q6,y,3-y)
+                        part = Warp.madd(Spv.component(x,i),wt[4*j+i],part)
+                    }
+                    total = Warp.madd(part,scale,total)
+                    if q5 {
+                        low = Warp.madd(((x.x+x.y)+x.z)+x.w,fp((offsets>>(j*8))&255),low)
+                    }
+                }
+                if !q5 && !q6 {
+                    for u in 0..16u32 {
+                        let j: u32 = 3-u%4
+                        let x: Quad = data[b*4+j]
+                        low = Warp.madd(Spv.component(x,3-u/4),fp((offsets>>(j*8))&255),low)
+                    }
+                }
+                let index: u32 = b*rows+r
+                let prev: f32 = sums[index]
+                if !q6 {
+                    prev = Warp.madd(-Warp.half(factors>>16),low,prev)
+                }
+                sums[index] = Warp.madd(total,Warp.half(factors),prev)
+            }
+        }
+        block += 2*warps
+    }
+    if one {
+        for b in 0..slots {
+            for r in 0..rows {
+                let value: f32 = Warp.sum(sums[b*rows+r])
+                if t.lane==0 {
+                    v[p.c+b*p.n+row+r] = value
+                }
+            }
+        }
+    } else {
+        for i in 0..slots*rows {
+            let value: f32 = Warp.sum(sums[i])
+            if t.lane==i {
+                sh[t.warp*slots*rows+i] = value
+            }
+        }
+        Warp.sync()
+        if t.tid<slots*rows {
+            let value: f32 = 0.0
+            for j in 0..warps {
+                value += sh[j*slots*rows+t.tid]
+            }
+            v[p.c+(t.tid/rows)*p.n+row+t.tid%rows] = value
+        }
+    }
+}
+
+// Quantize the activation once for all adjacent short-prompt matrices.
+// A block contains the half pair (scale, scaled sum) and 32 signed bytes.
+pub fn vk_prepare_q8(p: Op, t: Thread, mut v: [f32]) needs { Warp, Spv, Tile } {
+    let linear: u32 = t.group*128+t.tid
+    let x: f32 = v[linear/p.d*p.n+p.b+linear%p.d]
+    let scale: f32 = Warp.maximum(std.f32.abs(x))/127.0
+    let q: f32 = 0.0
+    if scale!=0.0 {
+        q = Spv.round(x*(1.0/scale))
+    }
+    let total: f32 = Warp.sum(q)
+    let pack: u32 = (Spv.byte_int(q)&255)<<((t.lane%4)*8)
+    pack |= Warp.shuffle(pack,1)
+    pack |= Warp.shuffle(pack,2)
+    // Four consecutive dot operations span four planes of 16 words.
+    // Keep the eight scale/sum pairs at the end of the 256-value tile.
+    let base: u32 = p.j+linear/256*72
+    let group: u32 = linear/32%8
+    if t.lane==0 {
+        v[base+64+group] = bits(Tile.pair(scale,scale*total))
+    }
+    if t.lane%4==0 {
+        v[base+t.lane%16/4*16+2*group+t.lane/16] = bits(pack)
+    }
+}
+
+pub fn vk_mmvq(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Spv, Warp } {
+    let one: bool = t.kind>=62
+    let variant: u32 = t.kind-pick(one,62,39)
+    let slots: u32 = pick(variant>=2,4,1)
+    let q5: bool = variant%2==1
+    let words: u32 = pick(q5,48,40)
+    let g: u32 = t.lane/2%8
+    let half_block: u32 = t.lane%2
+    let blocks: u32 = p.d/256
+    let start: u32 = p.a+t.group*2*blocks*words
+    let sums: [f32;8] = [0.0;8]
+    let block: u32 = t.warp*2+t.lane/16
+    while block<blocks {
+        for row in 0..2u32 {
+            let base: u32 = start+(block+row*blocks)*words
+            let factors: u32 = w[base+words-4]
+            let side: u32 = g/2%2
+            let field: u32 = g%2+g/4*2
+            let meta: u32 = base+words-8
+            let d: f32 = Warp.half(factors)*fp((w[meta+side]>>(8*field))&255)
+            let bias: f32 = Warp.half(factors>>16)*fp((w[meta+2+side]>>(8*field))&255)
+            let data: [u32;4] = [0;4]
+            for z in 0..4u32 {
+                if q5 {
+                    for a in 0..4u32 {
+                        let quad: u32 = z*2+a/2
+                        let h: u32 = side*8+quad%2*4+quad/2
+                        let ix: u32 = field*4+a%2+half_block*2
+                        let q: u32 = (w[base+2*h+ix/8]>>(ix%8*4))&15
+                        q |= ((w[base+32+h/2]>>(16*(h%2)+ix))&1)<<4
+                        data[z] |= q<<(8*a)
+                    }
+                } else {
+                    let quad: u32 = half_block*4+z
+                    let h: u32 = side*8+quad%2*4+quad/2
+                    let x: u32 = (w[base+2*h+field/2]>>(16*(field%2)))&65535
+                    data[z] = expand_nibbles(x)
+                }
+            }
+            for r in 0..slots {
+                let at: u32 = p.j+(r*blocks+block)*72
+                let ds: u32 = word(v[at+64+g])
+                let q: i32 = as_int(0)
+                for z in 0..4u32 {
+                    q += Spv.dot_i8(data[z],word(v[at+z*16+t.lane%16]))
+                }
+                sums[row*slots+r] += Warp.madd(Warp.half(ds)*d,as_float(q),-bias*(Warp.half(ds>>16)*0.5))
+            }
+        }
+        block += pick(one,2,8)
+    }
+    if one {
+        for r in 0..slots*2 {
+            let value: f32 = Warp.sum(sums[r])
+            if t.lane==0 {
+                v[p.c+(r%slots)*p.n+t.group*2+r/slots] = value
+            }
+        }
+        return
+    }
+    for r in 0..slots*2 {
+        let value: f32 = Warp.sum(sums[r])
+        if t.lane==r {
+            sh[r*4+t.warp] = value
+        }
+    }
+    Warp.sync()
+    if t.tid<slots*2 {
+        let total: f32 = 0.0
+        for i in 0..4u32 {
+            total += sh[t.tid*4+i]
+        }
+        v[p.c+(t.tid%slots)*p.n+t.group*2+t.tid/slots] = total
+    }
+}
+
+// Q8_0 gates retain the native GGUF block and FP16 scale. The short
+// checkpoint batch uses integer dot products with the prepared Q8_1 row.
+pub fn vk_q8(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Spv, Warp } {
+    let slots: u32 = pick(t.kind==45,p.m+1,pick(t.kind==44,1,4))
+    let sums: [f32;4] = [0.0;4]
+    let col: u32 = t.tid*8
+    while col<p.d {
+        let block: u32 = col/32
+        let base: u32 = p.a*4+(t.group*p.d/32+block)*34
+        let scale: f32 = Warp.half(Warp.byte_at(w,base)|(Warp.byte_at(w,base+1)<<8))
+        let ix: u32 = base+2+col%32
+        if t.kind==45 {
+            let lo: u32 = 0
+            let hi: u32 = 0
+            for i in 0..4u32 {
+                lo |= Warp.byte_at(w,ix+i)<<(8*i)
+                hi |= Warp.byte_at(w,ix+4+i)<<(8*i)
+            }
+            for r in 0..slots {
+                let off: u32 = p.j+(r*p.d/256+block/8)*72
+                let src: u32 = off+(col%16)/4*16+2*(block%8)+(col%32)/16
+                let q: i32 = Spv.dot_i8(lo,word(v[src]))+Spv.dot_i8(hi,word(v[src+16]))
+                sums[r] = Warp.madd(as_float(q)*scale,Warp.half(word(v[off+64+block%8])),sums[r])
+            }
+        } else {
+            let data: [f32;8] = [0.0;8]
+            for i in 0..8u32 {
+                data[i] = signed_byte(Warp.byte_at(w,ix+i))
+            }
+            let a: Quad = Spv.vec(data[0],data[1],data[2],data[3])
+            let b: Quad = Spv.vec(data[4],data[5],data[6],data[7])
+            for r in 0..slots {
+                let off: u32 = p.b+r*p.n+col
+                let z: f32 = Spv.dot(Warp.quad(v,off),a)+Spv.dot(Warp.quad(v,off+4),b)
+                sums[r] = Warp.madd(z,scale,sums[r])
+            }
+        }
+        col += 1024
+    }
+    for r in 0..slots {
+        let value: f32 = Warp.sum(sums[r])
+        if t.lane==0 {
+            sh[r*4+t.warp] = value
+        }
+    }
+    Warp.sync()
+    if t.tid<slots {
+        let total: f32 = 0.0
+        for i in 0..4u32 {
+            total += sh[t.tid*4+i]
+        }
+        v[p.c+t.tid*p.n+t.group] = total
+    }
+}

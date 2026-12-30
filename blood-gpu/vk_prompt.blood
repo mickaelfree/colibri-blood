@@ -1,0 +1,198 @@
+namespace kernels
+
+// Transpose to 16x16 half tiles. Incomplete columns read the final
+// embedding, but no padded result ever enters the causal state.
+pub fn vk_prepare_half(p: Op, t: Thread, mut v: [f32]) needs { Tile } {
+    let index: u32 = t.group*128+t.tid
+    let token: u32 = index%256/8
+    let k: u32 = index/256*16+index%8*2
+    let src: u32 = uint_min(token,uint_of(v[7])-1)*p.n+p.b+k
+    v[p.j+index] = bits(Tile.pair(v[src],v[src+1]))
+}
+
+// A subgroup expands the K block once for both 16-row activation
+// panels, covering up to 32 prompt positions and eight weight rows.
+// Each inner segment accumulates in half precision and joins the
+// output in FP32. Keep the original row counts across fused launches
+// to reproduce the device-dependent split and Stream-K boundaries.
+pub fn vk_mm(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Spv } {
+    let row: u32 = t.group*8
+    let n: u32 = uint_of(v[7])
+    if row>=p.e {
+        return
+    }
+    let q6: bool = t.kind==21
+    let q5: bool = t.kind==20
+    let q8: bool = t.kind==43
+    let pitch: u32 = pick(q6,56,pick(q5,48,40))
+    let blocks: u32 = p.d/256
+    let stride: u32 = blocks*pitch
+    let i: u32 = t.lane/4
+    let j: u32 = t.lane%4
+    let result: FloatTile = Spv.accum32(0.0)
+    let next: FloatTile = Spv.accum32(0.0)
+    let split: u32 = p.h
+    let extent: u32 = p.f
+    let local: u32 = row
+    if row>=p.f {
+        split = p.i
+        extent = p.g
+        local = (row-p.f)%p.g
+    }
+    let sms: u32 = p.k
+    // The local tile has 32 columns. Partition the inner dimension
+    // using the full prompt geometry, including earlier local tiles.
+    let length: u32 = uint_of(v[6])
+    let bm: u32 = 32
+    let bn: u32 = pick(length<=16,16,32)
+    if length>32 {
+        bn = 64
+        if extent>32 && length>64 {
+            bm = 128
+            let rows: u32 = (extent+127)/128
+            let medium: u32 = rows*((length+127)/128)
+            let large: u32 = rows*((length+255)/256)
+            bn = 128
+            if length>128 && (medium>sms || large>sms || (large<=sms/3 && medium>sms/2)) {
+                bn = 256
+            }
+        }
+        split = 1
+        if length>=bn && p.d>=2048 {
+            let tiles: u32 = ((extent+bm-1)/bm)*((length+bn-1)/bn)
+            if tiles<=sms/2 {
+                split = uint_min(8,sms/tiles)
+            } else if tiles<=2*sms/3 {
+                split = 3
+            }
+            while split>1 && (blocks+split-1)/split*(split-1)>=blocks {
+                split -= 1
+            }
+        }
+    }
+    let rows: u32 = (extent+bm-1)/bm
+    let tiles: u32 = rows*((length+bn-1)/bn)
+    let count: u32 = tiles*split
+    let capacity: u32 = (count+sms-1)/sms*sms
+    let stream: bool = !q8 && p.l!=0 && length%bn==0 && extent%bm==0 && count*10<capacity*9 && !(split==1 && p.d<=4096 && bn<=128 && count*4>=capacity*3)
+    let units: u32 = tiles*blocks
+    let groups: u32 = uint_max(1,uint_min(sms,units))
+    let spread: u32 = units/groups
+    let border: u32 = units%groups*(spread+1)
+    let origin: u32 = blocks*(local/bm+rows*(uint_of(v[2])/bn))
+    let step: u32 = (blocks+split-1)/split*256
+    // Stream-K stores the group which completes this tile in the
+    // destination. The fixup adds preceding groups from left to right.
+    let finish: u32 = 0
+    if stream {
+        let last: u32 = origin+blocks-1
+        let start: u32 = last-last%(spread+1)
+        if last>=border {
+            start = last-(last-border)%spread
+        }
+        finish = (uint_max(start,origin)-origin)*256
+    }
+    let first: u32 = finish
+    while first<p.d {
+        if stream {
+            let x: u32 = origin+first/256
+            let length: u32 = spread
+            if x<border {
+                length += 1
+            } else {
+                x -= border
+            }
+            step = (length-x%length)*256
+        }
+        let total: HalfTile = Spv.accum16(0.0)
+        let upper: HalfTile = Spv.accum16(0.0)
+        let stop: u32 = uint_min(first+step,p.d)
+        let kk: u32 = first
+        while kk<stop {
+            for part in 0..8u32 {
+                let k: u32 = kk+part*32
+                let low: RightTile = Spv.right(0.0)
+                let high: RightTile = Spv.right(0.0)
+                let base: u32 = p.a+(row+i)*stride+k/256*pitch
+                let sub: u32 = part
+                let side: u32 = pick(q6,sub/4,sub/2%2)
+                let field: u32 = pick(q6,part%4,sub%2+sub/4*2)
+                let meta: u32 = base+pitch-8
+                let scale: f32 = 0.0
+                let bias: f32 = 0.0
+                if q8 {
+                    base = p.a*4+((row+i)*p.d/32+k/32)*34
+                    scale = Warp.half(Warp.byte_at(w,base)|(Warp.byte_at(w,base+1)<<8))
+                } else {
+                    let factors: u32 = w[meta+4]
+                    scale = Warp.half(factors)
+                    if !q6 {
+                        scale *= fp((w[meta+side]>>(8*field))&255)
+                        bias = Warp.half(factors>>16)*fp((w[meta+2+side]>>(8*field))&255)
+                    }
+                }
+                for u in 0..8u32 {
+                    let at: u32 = j*2+u%2+u/2*8
+                    let value: f32 = 0.0
+                    if q8 {
+                        value = signed_byte(Warp.byte_at(w,base+2+at))*scale
+                    } else {
+                        let quad: u32 = pick(q5,at%16/2,at/4)
+                        let h: u32 = side*8+pick(q6,quad,quad%2*4+quad/2)
+                        let ix: u32 = field*4+pick(q5,at%2+u/4*2,at%4)
+                        if q6 {
+                            let q: f32 = vk_six(w[base+2*h],w[base+2*h+1],w[base+32+h],ix)
+                            let factor: f32 = signed_byte((w[meta+h/4]>>(8*field))&255)
+                            value = Spv.mul16(scale*factor,q)
+                        } else {
+                            let val: u32 = (w[base+2*h+ix/8]>>(ix%8*4))&15
+                            if q5 {
+                                val |= ((w[base+32+h/2]>>(16*(h%2)+ix))&1)<<4
+                            }
+                            value = Warp.madd(scale,fp(val),-bias)
+                        }
+                    }
+                    if u<4 {
+                        Spv.write_b(mut low,u,value)
+                    } else {
+                        Spv.write_b(mut high,u%4,value)
+                    }
+                }
+                let x: LeftTile = Spv.left(0.0)
+                let y: LeftTile = Spv.left(0.0)
+                let src: u32 = p.j+k*16
+                Spv.read_rows(mut x,v,src,8)
+                Spv.read_rows(mut y,v,src+256,8)
+                total = Spv.add16(x,low,total)
+                total = Spv.add16(y,high,total)
+                if n>16 {
+                    Spv.read_rows(mut x,v,src+128,8)
+                    Spv.read_rows(mut y,v,src+384,8)
+                    upper = Spv.add16(x,low,upper)
+                    upper = Spv.add16(y,high,upper)
+                }
+            }
+            kk += 256
+        }
+        result = Spv.accumulate(result,total)
+        next = Spv.accumulate(next,upper)
+        if stream && first==finish && finish>0 {
+            first = 0
+        } else {
+            first += step
+            if first==finish {
+                break
+            }
+        }
+    }
+    for u in 0..4u32 {
+        let token: u32 = i+u/2*8
+        let dest: u32 = row+j*2+u%2
+        if token<n && dest<p.e {
+            v[token*p.n+p.c+dest] = Spv.value32(result,u)
+            if token+16<n {
+                v[(token+16)*p.n+p.c+dest] = Spv.value32(next,u)
+            }
+        }
+    }
+}

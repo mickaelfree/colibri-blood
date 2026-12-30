@@ -1,0 +1,163 @@
+namespace colibri
+
+// Narrow Vulkan tiles cover 32 output rows. Keep enough work for
+// latency hiding without creating an empty final 256-column split.
+priv fn vk_parts(rows: u32, cols: u32, sms: u32) -> u32 {
+    let tiles=(rows+31)/32
+    if cols<2048 || tiles==0 || tiles>=4*sms { return 1 }
+    let parts=std.num.min(8u32,(8*sms+tiles-1)/tiles)
+    let blocks=cols/256
+    while parts>1 && (blocks+parts-1)/parts*(parts-1)>=blocks { parts-=1 }
+    parts
+}
+
+priv fn vk_cache_input(k: u32, mode: u64, next: u32) -> bool {
+    mode==3 && (k==2 || k==8) && next==13
+}
+
+priv fn vk_tensor_op(cmd: [u32], mode: u64, pitch: u64, work: u32, sms: u32, stream: bool, cached: bool) -> [u32;16] {
+    let batch=mode==2 || mode==3 || mode==7
+    let many=mode==4 || mode==5
+    let op=shape_op(cmd,batch,pitch)
+    let k=cmd[0]
+    let last=cmd[13]==1 && (k==1 || k==2 || k==3 || k>=12)
+    let big=many && !last && k!=9 && k!=10
+    let short=mode>=6 && !last
+    if big {
+        op[14]=31
+        if k!=6 && k!=7 { op[1]*=32 }
+    }
+    if k==1 || k>=12 {
+        let cols=cmd[5]
+        let rows=cmd[6]
+        if big {
+            op[0]=if k==1 { 43 } else { k+7 }
+            op[1]=rows/8
+            op[9]=if k==1 { 1 } else { vk_parts(cmd[7],cols,sms) }
+            op[10]=if k==1 { 1 } else { vk_parts(cmd[8],cols,sms) }
+            op[11]=work
+            op[12]=sms
+            op[13]=if stream { 1 } else { 0 }
+        } else if k==1 {
+            op[0]=if short { 45 } else if batch { 46 } else { 44 }
+            op[1]=rows
+            op[11]=work
+        } else if k!=14 && (short || cols>4096) && cmd[4]!=work {
+            // The broad FFN projects with one subgroup and accumulates
+            // consecutive pairs of K blocks in the same lane.
+            let start: u32=if cmd[7]>8192 || cols<1024 { 62 } else { 39 }
+            op[0]=start+k-12+(if batch { 2 } else { 0 })
+            op[1]=rows/2
+            op[11]=work
+        } else {
+            let one=(k==14 && cmd[7]>=4096) || cmd[7]>8192 || cols<1024
+            let tag: u32=if one { 32 } else if cols==1024 { 47 } else { 26 }
+            op[0]=tag+(k-12)+(if batch { 3 } else { 0 })
+            op[1]=rows/(if one { if batch || k!=14 { 8 } else { 4 } } else { 2 })
+            if cached && k==13 && !one {
+                op[0]=if cols==1024 { 61 } else { 60 }
+                op[11]=work
+            }
+        }
+    } else if k==5 {
+        op[0]=22+(if cmd[7]==256 { 1 } else { 0 })+(if batch || many { 2 } else { 0 })
+        op[1]=cmd[1]*(if many { 8 } else { 1 })
+    } else if k<9 {
+        op[0]=if k<5 { 52+k } else { 51+k }
+        if k==7 { op[1]=cmd[1]/4 }
+        if k==2 {
+            // The hybrid residual has no fused add/RMS at the tail.
+            if cmd[9]==2 { op[8]=0 }
+            op[9]=if many && cmd[8]==1 { 1 } else { 0 }
+        }
+    }
+    op
+}
+
+// Only the first consumer of an input needs a preparation dispatch.
+// A preceding FP32 projection can share the input without preparing it.
+priv fn vk_preparation(k: u32) -> u32 {
+    if (k>=19 && k<=21) || k==43 { return 18 }
+    if (k>=39 && k<=42) || k==45 || (k>=62 && k<=65) { return 38 }
+    0
+}
+
+test "Vulkan reduction boundaries use each unfused projection" {
+    assert vk_parts(1024,3584,48)==7
+    assert vk_parts(1536,8960,48)==7
+    assert vk_parts(8192,3584,48)==1
+    let c: [u32;16]=[13,1536,64,2048,4096,1024,6144,6144,6144,0,0,0,0,0,0,0]
+    let tile=vk_tensor_op(c,5,320000,65536,48,true,false)
+    assert tile[0]==20 && tile[1]==768 && tile[12]==48 && tile[14]==31
+    assert vk_preparation(tile[0])==18
+    let draft=vk_tensor_op(c,3,320000,65536,48,true,true)
+    assert draft[0]==61 && draft[1]==3072 && draft[11]==65536
+    let tail=vk_tensor_op(c,7,320000,65536,48,true,false)
+    assert tail[0]==42 && tail[1]==3072 && vk_preparation(tail[0])==38
+}
+
+test "Vulkan short and verified projections use distinct activation formats" {
+    let q8: [u32;16]=[1,8,64,2048,8192,1024,32,16,16,0,0,0,0,0,0,0]
+    let mm=vk_tensor_op(q8,4,320000,65536,48,true,false)
+    let q=vk_tensor_op(q8,6,320000,65536,48,true,false)
+    let four=vk_tensor_op(q8,3,320000,65536,48,true,false)
+    assert mm[0]==43 && mm[14]==31 && vk_preparation(mm[0])==18
+    assert q[0]==45 && q[14]==0 && vk_preparation(q[0])==38
+    assert four[0]==46 && four[14]==3 && vk_preparation(four[0])==0
+    assert vk_cache_input(8,3,13) && !vk_cache_input(8,7,13)
+}
+
+// 0..7 use one 32-key tile per split. 8..15 allow several tiles
+// per split. 16..17 select 64-key tiles or the BF16 scan.
+priv const VK_MODES: u64 = 18
+
+priv fn vk_base_mode(index: u64) -> u64 {
+    if index>=16 { index-12 } else { index%8 }
+}
+
+// Align each split of the paged KV extent to the key tile width.
+// Small batches pack the query heads sharing a KV head together.
+priv fn vk_split_size(span: u64, end: u64, width: u64, heads: u64, kv: u64, sms: u64) -> u64 {
+    let tile: u64=if span>=32 && width==128 { 64 } else { 32 }
+    let height: u64=if span>=32 { 64 } else { 32 }
+    let work=heads*((std.num.max(1u64,span)+height-1)/height)
+    if span<=8 && heads>kv {
+        let ratio=heads/kv
+        let fold=std.num.max(1u64,32/ratio)
+        work=kv*((std.num.max(1u64,span)+fold-1)/fold)
+    }
+    let splits=std.num.max(1u64,2*sms/work)
+    let context=(end+255)/256*256
+    std.num.max(1u64,(context/splits+tile-1)/tile)
+}
+
+// All four rows of one cooperative attention dispatch share a reduction
+// tree. When the padded KV extent grows, accept only the rows whose tree
+// still matches single-token decode. A later launch overwrites the suffix.
+priv fn vk_draft_width(pos: u64, width: u64, heads: u64, kv: u64, sms: u64) -> u64 {
+    let left = 256-pos%256
+    if left>=4 { return 4 }
+    let first = vk_split_size(0,pos+1,width,heads,kv,sms)
+    if first==vk_split_size(0,pos+4,width,heads,kv,sms) { 4 } else { left }
+}
+
+test "a speculative Vulkan group must preserve each row's decode reduction" {
+    assert vk_draft_width(252,128,16,8,48)==4
+    assert vk_draft_width(253,128,16,8,48)==3
+    assert vk_draft_width(254,128,16,8,48)==2
+    assert vk_draft_width(255,128,16,8,48)==1
+    assert vk_draft_width(256,128,16,8,48)==4
+    // Both 512 and 768 keys use two tiles per split. At 1024 it is three.
+    assert vk_draft_width(511,128,16,8,48)==4
+    assert vk_draft_width(767,128,16,8,48)==1
+    assert vk_draft_width(255,128,12,2,48)==4
+}
+
+test "attention splits use padded KV size and the physical prompt width" {
+    assert vk_base_mode(11)==3 && vk_base_mode(15)==7 && vk_base_mode(17)==5
+    assert vk_split_size(0,256,128,16,8,48)==1
+    assert vk_split_size(0,257,128,16,8,48)==2
+    assert vk_split_size(0,257,128,12,2,48)==1
+    assert vk_split_size(65,65,128,16,8,48)==2
+    assert vk_split_size(512,512,256,8,2,48)==16
+}

@@ -1,0 +1,161 @@
+namespace colibri
+
+priv const VK_12: u32 = 4202496
+priv const VK_PROGRAMS: u64 = 72
+
+// VkExtensionProperties has a 256 byte name followed by a uint32_t.
+priv fn vk_supports(data: [u8], name: str) -> bool {
+    if name.len()>=256 { return false }
+    for i in 0..data.len()/260 {
+        let start = 260*i
+        if data[start+name.len()]!=0 { continue }
+        let equal = for j in 0..name.len() {
+            if data[start+j]!=name.byte(j) { break false }
+        } else { true }
+        if equal { return true }
+    }
+    false
+}
+
+priv fn vk_accumulators(records: [u32]) -> bool {
+    let half = false
+    let full = false
+    // VkCooperativeMatrixPropertiesKHR, LP64. Require subgroup scope,
+    // 16x8x16 FP16 multiplicands and both accumulator/result formats.
+    for i in 0..records.len()/14 {
+        let r = records[14*i..14*i+14]
+        if r[4]!=16 || r[5]!=8 || r[6]!=16 || r[7]!=0 || r[8]!=0 || r[11]!=0 || r[12]!=3 { continue }
+        if r[9]==0 && r[10]==0 { half = true }
+        if r[9]==1 && r[10]==1 { full = true }
+    }
+    half && full
+}
+
+priv fn vk_bfloat(records: [u32]) -> bool {
+    for i in 0..records.len()/14 {
+        let r=records[14*i..14*i+14]
+        if r[4]==16 && r[5]==16 && r[6]==16 && r[7]==1000141000 && r[8]==1000141000 &&
+            r[9]==1 && r[10]==1 && r[11]==0 && r[12]==3 { return true }
+    }
+    false
+}
+
+priv fn vk_tensor_shapes(mut d: Device, physical: u64) -> bool needs { Gpu } {
+    let get=Gpu.symbol(d.lib,c"vkGetInstanceProcAddr")
+    if get==0 { return false }
+    let fp=Gpu.vk_address(get,d.vk.instance,c"vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR")
+    if fp==0 { return false }
+    let records=Vec.filled<u32>(1024*14,0)
+    for i in 0..1024 { records[i*14]=1000506001 }
+    let count: u32=1024
+    if Gpu.vk_matrices(fp,physical,mut count,mut records)!=0 || count>1024 { return false }
+    d.vk.chunked=vk_bfloat(records[..count.to_u64()*14])
+    vk_accumulators(records[..count.to_u64()*14])
+}
+
+priv fn vk_field(ptr: u64, offset: u64) -> u32 needs { Gpu } {
+    let val: [u32;1]=[0]
+    let _=Gpu.read_words(mut val,ptr+offset,4)
+    val[0]
+}
+
+// The per-lane cooperative fragment map is specific to NVIDIA.
+// Unsupported devices retain the general graph and never load these
+// shaders. No optional feature is requested before it has been queried.
+priv fn vk_tensor_device(mut d: Device, physical: u64, mut info: VkDeviceCreateInfo) needs { Gpu } {
+    let enumerate=Gpu.symbol(d.lib,c"vkEnumerateDeviceExtensionProperties")
+    let props=Gpu.symbol(d.lib,c"vkGetPhysicalDeviceProperties2")
+    let feats=Gpu.symbol(d.lib,c"vkGetPhysicalDeviceFeatures2")
+    if enumerate==0 || props==0 || feats==0 { return }
+    let ext=Vec.filled<u8>(1024*260,0)
+    let count: u32=1024
+    if Gpu.vk_extensions(enumerate,physical,0,mut count,mut ext)!=0 || count>1024 { return }
+    let list=ext[..count.to_u64()*260]
+    if !vk_supports(list,"VK_KHR_cooperative_matrix") || !vk_supports(list,"VK_KHR_shader_integer_dot_product") ||
+       !vk_supports(list,"VK_EXT_subgroup_size_control") || !vk_supports(list,"VK_NV_shader_sm_builtins") ||
+       !vk_tensor_shapes(mut d,physical) { return }
+
+    // Query SM count, compute-stage support and round-to-nearest-even.
+    let sm=native(d,8,[1000154001,0,0])
+    let matrix=native(d,9,[1000506002,sm,0])
+    let rounding=native(d,10,[1000197000,matrix,0,0,0,0,0,0,0,0,0])
+    let data=Vec.filled<u32>(256,0)
+    data[0]=1000059001
+    data[2]=(rounding&4294967295).to_u32()
+    data[3]=(rounding>>32).to_u32()
+    Gpu.vk_props(props,physical,mut data)
+    let sms=vk_field(sm,16)
+    if sms==0 || sms>65535 || vk_field(matrix,16)&32==0 || vk_field(rounding,60)==0 { return }
+
+    // SPIR-V 1.5 cooperative operations require full compute subgroups.
+    let bf=if d.vk.chunked && vk_supports(list,"VK_KHR_shader_bfloat16") &&
+        vk_supports(list,"VK_NV_cooperative_matrix2") { native(d,17,[1000141000,0,0,0]) } else { 0 }
+    let subgroup=native(d,16,[1000225002,bf,0])
+    let dot=native(d,11,[1000280000,subgroup,0])
+    let coop=native(d,12,[1000506000,dot,0])
+    let memory=native(d,13,[1000211000,coop,0,0])
+    let half=native(d,14,[1000082000,memory,0])
+    let features=Vec.filled<u32>(64,0)
+    features[0]=1000059000
+    features[2]=(half&4294967295).to_u32()
+    features[3]=(half>>32).to_u32()
+    Gpu.vk_props(feats,physical,mut features)
+    for addr in [dot,coop,memory,half] {
+        if vk_field(addr,16)==0 { return }
+    }
+    if vk_field(subgroup,20)==0 { return }
+    // Clear other returned flags, including robust access and int8.
+    d.vk.chunked=bf!=0 && vk_field(bf,16)!=0 && vk_field(bf,24)!=0
+    if d.vk.chunked { let _=native(d,17,[1000141000,0,1,1]) }
+    let _=native(d,16,[1000225002,if d.vk.chunked { bf } else { 0 },pair32(0,1)])
+    let _=native(d,11,[1000280000,subgroup,1])
+    let _=native(d,12,[1000506000,dot,1])
+    let _=native(d,13,[1000211000,coop,1,0])
+    let _=native(d,14,[1000082000,memory,1])
+    info.p_next=half
+    info.enabled_extension_count=if d.vk.chunked { 4 } else { 3 }
+    info.pp_enabled_extension_names=native(d,15,[c"VK_KHR_cooperative_matrix".as_ptr(),c"VK_KHR_shader_integer_dot_product".as_ptr(),
+        c"VK_EXT_subgroup_size_control".as_ptr(),c"VK_KHR_shader_bfloat16".as_ptr()])
+    d.vk.sms=sms
+    d.vk.stream_k=vk_supports(list,"VK_NV_cooperative_matrix2")
+}
+
+test "the cooperative device path requires both result types in subgroup scope" {
+    let r=Vec.filled<u32>(28,0)
+    for i in 0..2 {
+        let start=14*i
+        r[start+4]=16
+        r[start+5]=8
+        r[start+6]=16
+        r[start+9]=i.to_u32()
+        r[start+10]=i.to_u32()
+        r[start+12]=3
+    }
+    assert vk_accumulators(r)
+    assert !vk_accumulators(r[..14])
+    r[12]=2
+    assert !vk_accumulators(r)
+    r[12]=3
+    r[11]=1
+    assert !vk_accumulators(r)
+}
+
+test "Vulkan extension matching respects the record boundary and terminator" {
+    let buf=Vec.filled<u8>(520,0)
+    let name="VK_KHR_cooperative_matrix"
+    for i in 0..name.len() { buf[260+i]=name.byte(i) }
+    assert vk_supports(buf,name)
+    assert !vk_supports(buf,"VK_KHR_cooperative")
+    assert !vk_supports(buf[..519],name)
+    assert !vk_supports(buf,"VK_NV_cooperative_matrix2")
+}
+
+test "Vulkan enables chunked recurrence only with BF16 products and FP32 accumulation" {
+    let r: [u32;14]=[1000506001,0,0,0,16,16,16,1000141000,1000141000,1,1,0,3,0]
+    assert vk_bfloat(r) && !vk_accumulators(r)
+    r[10]=0
+    assert !vk_bfloat(r)
+    r[10]=1
+    r[5]=8
+    assert !vk_bfloat(r)
+}

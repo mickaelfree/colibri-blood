@@ -10,7 +10,7 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 trap 'exit 1' HUP INT TERM
 mkdir -p "$tmp/project"
-cp package.blood package.lock gpu.blood driver.blood vk_types.blood cuda.blood vulkan.blood gpu_graph.blood math.blood model.blood gguf_quant.blood "$tmp/project/"
+cp package.blood package.lock gpu.blood driver.blood vk_types.blood cuda.blood vulkan.blood vk_tensor.blood vk_schedule.blood gpu_graph.blood tensor_schedule.blood math.blood model.blood gguf_quant.blood "$tmp/project/"
 cp tools/gpu-smoke.blood.in "$tmp/project/main.blood"
 for backend do
     case "$backend" in

@@ -82,6 +82,7 @@ priv const VK_11: u32 = 4198400
 
 priv struct Vulkan {
     api: VkApi = VkApi {}, dir: str = "", instance: u64 = 0, device: u64 = 0, queue: u64 = 0,
+    sms: u32 = 0, stream_k: bool = false, chunked: bool = false,
     memory: Vec<u32> = [], max_buffer: u64 = 0, subgroups: bool = false,
     pool: u64 = 0, fence: u64 = 0, bindings: u64 = 0, layout: u64 = 0, descriptors: u64 = 0,
     set: u64 = 0, commands: Vec<u64> = [], pipelines: Vec<u64> = [], staging: Buffer = Buffer {}
@@ -100,6 +101,7 @@ priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
     let best: u64=0
     let api: u32=0
     let shared: u32=0
+    let candidate=false
     for i in 0..count.to_u64() {
         let props=Vec.filled<u32>(256,0)
         Gpu.vk_props(a.vkGetPhysicalDeviceProperties,list[i],mut props)
@@ -118,6 +120,8 @@ priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
             // LP64 VkPhysicalDeviceLimits.maxStorageBufferRange / maxComputeSharedMemorySize.
             d.vk.max_buffer=props[324/4].to_u64()
             shared=props[512/4]
+            candidate=version>=VK_12 && api>=VK_12 && props[2]==4318 && shared>=33024 &&
+                      props[528/4]>=512 && props[532/4]>=512
             if queues[6*j]&1 == 0 { break }
         }
     }
@@ -133,6 +137,7 @@ priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
         let flags: [u32;4]=[0,0,0,0]
         let _=Gpu.read_words(mut flags,sub+16,16)
         d.vk.subgroups=flags[0]==32 && flags[1]&32 != 0 && flags[2]&20 == 20
+        candidate=candidate && d.vk.subgroups && flags[2]&64 != 0
     }
     d.vk.memory=Vec.filled<u32>(132,0)
     Gpu.vk_props(a.vkGetPhysicalDeviceMemoryProperties,physical,mut d.vk.memory)
@@ -140,13 +145,22 @@ priv fn vk_choose(mut d: Device, version: u32) needs { Gpu } fails { Problem } {
     let priority=native(d,0,[1065353216])
     let queue=native(d,1,[2,0,pair32(0,family.to_u64()),1,priority])
     let info=VkDeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue }
-    check_driver(Gpu.make_device(a.vkCreateDevice,physical,info,0,mut d.vk.device),"vkCreateDevice")?
+    if candidate { vk_tensor_device(mut d,physical,mut info) }
+    let status=Gpu.make_device(a.vkCreateDevice,physical,info,0,mut d.vk.device)
+    if status!=0 && d.vk.sms!=0 {
+        d.vk.sms=0
+        d.vk.stream_k=false
+        d.vk.chunked=false
+        let basic=VkDeviceCreateInfo { queue_create_info_count: 1, p_queue_create_infos: queue }
+        status=Gpu.make_device(a.vkCreateDevice,physical,basic,0,mut d.vk.device)
+    }
+    check_driver(status,"vkCreateDevice")?
     let dev=d.vk.device
     Gpu.vk_queue(a.vkGetDeviceQueue,dev,family,0,mut d.vk.queue)
     let pool=VkCommandPoolCreateInfo { flags: 2, queue_family_index: family }
     check_driver(Gpu.make_command_pool(a.vkCreateCommandPool,dev,pool,0,mut d.vk.pool),"vkCreateCommandPool")?
-    let cmds=VkCommandBufferAllocateInfo { command_pool: d.vk.pool, command_buffer_count: 5 }
-    d.vk.commands=Vec.filled<u64>(5,0)
+    let cmds=VkCommandBufferAllocateInfo { command_pool: d.vk.pool, command_buffer_count: 1+VK_MODES.to_u32() }
+    d.vk.commands=Vec.filled<u64>(1+VK_MODES,0)
     check_driver(Gpu.vk_commands(a.vkAllocateCommandBuffers,dev,cmds,mut d.vk.commands),"vkAllocateCommandBuffers")?
     check_driver(Gpu.make_fence(a.vkCreateFence,dev,VkFenceCreateInfo {},0,mut d.vk.fence),"vkCreateFence")?
 }
@@ -158,7 +172,7 @@ priv fn vk_open(mut d: Device, dir: str) needs { Gpu, std.sys.Fs } fails { Probl
     let version: u32=4194304
     let enumerate=Gpu.symbol(d.lib,c"vkEnumerateInstanceVersion")
     if enumerate!=0 { check_driver(Gpu.vk_version(enumerate,mut version),"vkEnumerateInstanceVersion")? }
-    let use_api: u64=if version>=VK_11 { VK_11.to_u64() } else { 4194304 }
+    let use_api: u64=if version>=VK_12 { VK_12.to_u64() } else if version>=VK_11 { VK_11.to_u64() } else { 4194304 }
     let app=native(d,0,[0,0,0,0,0,pair32(0,use_api)])
     let instance=VkInstanceCreateInfo { p_application_info: app }
     check_driver(Gpu.make_instance(a.vkCreateInstance,instance,0,mut d.vk.instance),"vkCreateInstance")?
@@ -178,12 +192,12 @@ priv fn vk_open(mut d: Device, dir: str) needs { Gpu, std.sys.Fs } fails { Probl
     let set_info=VkDescriptorSetAllocateInfo { descriptor_pool: d.vk.descriptors, descriptor_set_count: 1, p_set_layouts: layouts }
     check_driver(Gpu.vk_set(a.vkAllocateDescriptorSets,dev,set_info,mut d.vk.set),"vkAllocateDescriptorSets")?
     d.vk.staging=vk_alloc(d,STAGING,true)?
-    d.vk.pipelines=Vec.filled<u64>(18,0)
+    d.vk.pipelines=Vec.filled<u64>(VK_PROGRAMS,0)
     d.vk.pipelines[11]=vk_program(d,11)?
 }
 
 priv fn vk_program(d: Device, kind: u64) -> u64 needs { Gpu, std.sys.Fs } fails { Problem } {
-    let path=std.path.join(d.vk.dir,"v2-$kind.spv")
+    let path=std.path.join(d.vk.dir,"v3-$kind.spv")
     let code=std.sys.Fs.read_regular_bounded(path,1048576) ?? fail Problem { message: "cannot read $path" }
     if code.len()<20 || code.len()%4!=0 || std.bytes.load_u32_le(code,0)!=119734787 {
         fail Problem { message: "invalid SPIR-V module $path" }
@@ -198,7 +212,8 @@ priv fn vk_program(d: Device, kind: u64) -> u64 needs { Gpu, std.sys.Fs } fails 
     let module: u64=0
     check_driver(Gpu.make_shader_module(a.vkCreateShaderModule,dev,source,0,mut module),"vkCreateShaderModule")?
     defer Gpu.vk_drop(a.vkDestroyShaderModule,dev,module,0)
-    let entry=VkPipelineShaderStageCreateInfo { stage: 32, module, p_name: c"main".as_ptr() }
+    let full=(kind>=19 && kind<=25) || kind==43 || kind>=66
+    let entry=VkPipelineShaderStageCreateInfo { flags: if full { 2 } else { 0 }, stage: 32, module, p_name: c"main".as_ptr() }
     let info=VkComputePipelineCreateInfo { stage: entry, layout: d.vk.layout }
     let pipeline: u64=0
     check_driver(Gpu.vk_compute(a.vkCreateComputePipelines,dev,0,1,info,0,mut pipeline),"vkCreateComputePipelines $kind")?
@@ -207,9 +222,19 @@ priv fn vk_program(d: Device, kind: u64) -> u64 needs { Gpu, std.sys.Fs } fails 
 
 priv fn vk_prepare(mut d: Device) needs { Gpu, std.sys.Fs } fails { Problem } {
     if !d.vk.subgroups { fail Problem { message: "graph needs Vulkan 1.1 and 32-lane compute subgroups with arithmetic and shuffle" } }
-    for i in 0..18 {
-        if i!=11 { d.vk.pipelines[i]=vk_program(d,i)? }
+    // Only the unpacker runs during upload. Compile the other
+    // pipelines on their first occurrence while recording the graph.
+    let pack: u64=if d.tensor { 53 } else { 0 }
+    d.vk.pipelines[pack]=vk_program(d,pack)?
+}
+
+priv fn vk_record_op(mut d: Device, cmd: u64, op: [u32])
+    needs { Gpu, std.sys.Fs } fails { Problem } {
+    let kind=op[0].to_u64()
+    if d.vk.pipelines[kind]==0 {
+        d.vk.pipelines[kind]=vk_program(d,kind)?
     }
+    vk_dispatch(d,cmd,kind,op,op[1])
 }
 
 priv fn vk_clear(mut d: Device) needs { Gpu } {
@@ -343,7 +368,7 @@ priv fn vk_pack(d: Device, part: [u8], op: [u32]) needs { Gpu } fails { Problem 
     let cmd=vk_begin(d,0)?
     Gpu.vk_copy(d.vk.api.vkCmdCopyBuffer,cmd,d.vk.staging.handle,d.weights.handle,1,[0,d.words*4,(part.len()+3)/4*4])
     vk_inputs(d,cmd)
-    vk_dispatch(d,cmd,0,op,op[1])
+    vk_dispatch(d,cmd,op[0].to_u64(),op,op[1])
     vk_finish(d,cmd)?
 }
 
@@ -367,30 +392,56 @@ priv fn vk_project(d: Device, b: Buffer, x: [f32], mut y: [f32], inner: u64, dty
     let _=Gpu.load(mut y,d.vk.staging.host,y.len()*4)
 }
 
-priv fn vk_record(d: Device, commands: [u32], mode: u64) needs { Gpu } fails { Problem } {
-    let cmd=vk_begin(d,mode+1)?
+priv fn vk_record(mut d: Device, commands: [u32], index: u64) needs { Gpu, std.sys.Fs } fails { Problem } {
+    let cmd=vk_begin(d,index+1)?
+    let mode=vk_base_mode(index)
     let copy=d.vk.api.vkCmdCopyBuffer
     Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[0,0,(d.dim+8)*4])
-    if mode>=2 {
-        for r in 1..4 {
-            Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[(8+r*d.dim)*4,(8+r*d.pitch)*4,d.dim*4])
-        }
+    let many=mode==4 || mode==5
+    let batch=mode==2 || mode==3 || mode==7
+    let rows: u64=if many { 32 } else if batch { 4 } else { 1 }
+    for r in 1..rows {
+        Gpu.vk_copy(copy,cmd,d.vk.staging.handle,d.scratch.handle,1,[(8+r*d.dim)*4,(8+r*d.pitch)*4,d.dim*4])
     }
     vk_inputs(d,cmd)
     let projection=false
+    let cached=false
     let source: u32=0
-    for i in 0..commands.len()/16 {
-        let op=shape_op(commands[i*16..i*16+16],mode>=2,d.pitch)
-        let matrix=op[0]==1 || op[0]>=12
-        // Adjacent projections of the same input have disjoint destinations.
-        if i>0 && !(projection && matrix && source==op[3]) {
-            vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE)
+    let prepared: u32=0
+    let count=commands.len()/16
+    for i in 0..count {
+        let c=commands[i*16..i*16+16]
+        let op=if d.tensor {
+            vk_tensor_op(c,mode,d.pitch,d.logits.to_u32(),d.vk.sms,d.vk.stream_k,cached)
+        } else { shape_op(c,batch,d.pitch) }
+        if index>=8 && c[0]==5 {
+            op[0]=if index>=16 && c[7]==128 { 70 } else { op[0]+44 }
         }
+        if index>=16 && c[0]==7 && d.vk.chunked && d.width==256 { op[0]=71 }
+        let matrix=c[0]==1 || c[0]>=12
+        // Adjacent projections of the same input have disjoint destinations.
+        if !(projection && matrix && source==op[3]) {
+            if i>0 { vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE) }
+            prepared=0
+        }
+        let prepare=vk_preparation(op[0])
+        if prepare!=0 && prepared!=prepare {
+            let aux=shape_op(c,false,d.pitch)
+            aux[0]=prepare
+            aux[1]=if prepare==18 { c[5]/16*2 } else { c[5]/128*(op[14]+1) }
+            aux[11]=d.logits.to_u32()
+            aux[14]=op[14]
+            vk_record_op(mut d,cmd,aux)?
+            vk_sync(d,cmd,VK_COMPUTE,VK_SHADER_WRITE,VK_COMPUTE,VK_SHADER_READ|VK_SHADER_WRITE)
+            prepared=prepare
+        }
+        cached=d.tensor && i+1<count && vk_cache_input(c[0],mode,commands[16*i+16])
+        if cached { op[10]=d.logits.to_u32() }
         projection=matrix
         source=op[3]
-        vk_dispatch(d,cmd,op[0].to_u64(),op,op[1])
+        vk_record_op(mut d,cmd,op)?
     }
-    if mode%2==1 { vk_output(d,cmd,4,4,if mode>=2 { 16 } else { 4 }) }
+    if mode%2==1 || mode==6 { vk_output(d,cmd,4,4,if batch { 16 } else { 4 }) }
     check_driver(Gpu.single(d.vk.api.vkEndCommandBuffer,cmd),"vkEndCommandBuffer")?
 }
 

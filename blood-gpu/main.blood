@@ -7,6 +7,8 @@ priv fn alpha(c: u8) -> bool { c == 95 || (c >= 65 && c <= 90) || (c >= 97 && c 
 
 priv fn expression(src: str, cuda: bool) -> str {
     let line = src.replace("mut sh,", if cuda { "sh," } else { "" })
+    if !cuda { line = line.replace("mut ","") }
+    line = line.replace("mut v,", "v,").replace("x.to_i32()", "int(x)")
     line = line.replace("x.to_f32()", "float(x)").replace("x.to_u32()", "uint(x)")
     line = line.replace("x.to_bits()", if cuda { "__float_as_uint(x)" } else { "floatBitsToUint(x)" })
     line = line.replace("!x.is_finite()", "IS_BAD(x)")
@@ -48,17 +50,28 @@ priv fn statement(src: str, cuda: bool) -> str {
         let name = names[0]
         let ty = names[1]
         let init = parts[1]
-        if ty.starts_with("[f32;") {
-            let count = ty[5..ty.len()-1]
+        if ty.starts_with("[") {
+            let item = ty[1..ty.len()-1].clone().split(";")
+            let scalar = spelling(item[0],cuda)
+            let count = item[1]
             let data = init[1..init.len()-1].clone()
-            if data.starts_with("0.0;") {
-                return "float $name[$count]; UNROLL for (uint init_i=0u; init_i<$count; ++init_i) $name[init_i]=0.0;"
+            if !cuda && data.contains(";") && !data.starts_with("0.0;") && !data.starts_with("0;") {
+                let value = expression(data.split(";")[0],false)
+                return "$scalar $name[$count]; UNROLL for (uint init_i=0u; init_i<$count; ++init_i) $name[init_i]=$value;"
+            }
+            if data.starts_with("0.0;") || data.starts_with("0;") {
+                return "$scalar $name[$count]; UNROLL for (uint init_i=0u; init_i<$count; ++init_i) $name[init_i]=0;"
             }
             let elems = expression(data,cuda)
-            if cuda { return "float $name[$count] = {$elems};" }
-            return "float $name[$count] = float[$count]($elems);"
+            if cuda { return "$scalar $name[$count] = {$elems};" }
+            return "$scalar $name[$count] = $scalar[$count]($elems);"
         }
         let value = expression(init,cuda)
+        // SPIR-V NoContraction has to reach the operand expression.
+        // Putting precise on a temporary inside a helper loses this.
+        if !cuda && init.starts_with("Tile.mul(") {
+            return "precise float $name = $value;"
+        }
         return "${spelling(ty,cuda)} $name = $value;"
     }
     for keyword in ["if","} else if","while"] {
@@ -102,10 +115,16 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
         let sig = lines[0].clone().split("(")
         if portable && sig[0].starts_with("block_") { continue }
         let args = sig[1].clone().split(") -> ")
-        let result = args[1].clone().split(" ")
+        let returns = if args.len()==1 { "void" } else { args[1].clone().split(" ")[0].clone() }
         let params: Vec<str> = []
-        for field in args[0].clone().split(", ") {
-            if field == "mut sh: [f32]" {
+        for field in args[0].clone().split(")")[0].clone().split(", ") {
+            if field == "mut v: [f32]" {
+                params.push("float *v")
+            } else if field == "v: [f32]" {
+                params.push("const float *v")
+            } else if field == "w: [u32]" {
+                params.push("const uint *w")
+            } else if field == "mut sh: [f32]" {
                 if cuda { params.push("float *sh") }
             } else {
                 let item = field.split(": ")
@@ -113,7 +132,7 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
             }
         }
         if cuda { code.push("__device__ __forceinline__ ") }
-        code.push("${spelling(result[0],cuda)} ${sig[0]}(${std.text.join(params,", ")}) {\n")
+        code.push("${spelling(returns,cuda)} ${sig[0]}(${std.text.join(params,", ")}) {\n")
         code.push(body(lines,cuda))
         code.push("}\n")
     }
@@ -123,6 +142,8 @@ priv fn helpers(src: str, cuda: bool, portable: bool) -> str {
 // Fail the build if the compiler host violates the representation and
 // slot-addressing assumptions used by the target programs.
 priv fn check_host() {
+    assert expand_nibbles(4660)==16909060
+    assert vk_index(0)==0 && vk_index(16)==2 && vk_index(31)==31
     assert word(bits(1065353216)) == 1065353216 && invalid(bits(2139095040))
     assert signed_byte(128) == -128.0 && signed_byte(255) == -1.0
     let p = Op { kind: 3, groups: 4, a: 0, b: 128, c: 0, d: 0, e: 0, f: 0,
@@ -138,28 +159,70 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std
     if args.len()!=1 { return 2 }
     let cuda = args[0]=="cuda"
     let k = if cuda { 0 } else { std.num.parse_u64(args[0]) ?? 99 }
-    if k>=18 { return 2 }
-    let names = ["pack","dense","norm","swiglu","rope","attend","convolve","recurrent",
-                 "gated_norm","argmax","argmax","project","packed","packed","packed","packed","packed","packed"]
+    if k>=72 { return 2 }
+    let names = ["pack","dense","norm",if cuda { "swiglu" } else { "vk_swiglu" },"rope","attend","convolve","recurrent",
+                 "gated_norm","argmax","argmax","project","packed","packed","packed","packed","packed","packed",
+                 "pack_k","matrix_q8","rms","activate","rotate","flash","flash","conv","delta","rms_gate",
+                 "mm_vector","mm_vector","mm_vector","mm_vector","mm_vector","mm_vector",
+                 "mm_prompt","mm_prompt","mm_prompt","mm_vector","mm_vector","mm_vector","flash","flash","matrix_q8","flash","flash"]
+    let shaders = [
+        "vk_prepare_half","vk_mm","vk_mm","vk_mm","vk_flash","vk_flash","vk_flash","vk_flash",
+        "vk_vector","vk_vector","vk_vector","vk_vector","vk_vector","vk_vector",
+        "vk_vector","vk_vector","vk_vector","vk_vector","vk_vector","vk_vector",
+        "vk_prepare_q8","vk_mmvq","vk_mmvq","vk_mmvq","vk_mmvq","vk_mm","vk_q8","vk_q8","vk_q8",
+        "vk_vector","vk_vector","vk_vector","vk_vector","vk_vector","vk_vector",
+        "vk_pack","vk_rms","vk_activate","vk_rotate","vk_conv","vk_delta","vk_gate","vk_vector","vk_vector",
+        "vk_mmvq","vk_mmvq","vk_mmvq","vk_mmvq",
+        "vk_flash","vk_flash","vk_flash","vk_flash","vk_flash","vk_chunk"
+    ]
     let sources = Map.new<str,str>()
-    for file in ["matrices","attention","recurrent","projections"] {
+    let files: Vec<str> = ["matrices","attention","recurrent","projections"]
+    if cuda {
+        for file in ["tensor_k","tensor_norm","tensor_attention","tensor_delta"] {
+            files.push(file.clone())
+        }
+    }
+    if !cuda && k>=18 {
+        files = ["vk_k","vk_prompt","vk_attention","vk_delta","vk_chunk"]
+    }
+    let wanted = if k>=18 { shaders[k-18] } else { names[k] }
+    for file in files {
         let src = std.sys.Fs.read_text("$file.blood")?
         let chunks = src.split("\npub fn ")
         for i in 1..chunks.len() {
             let lines = chunks[i].lines()
             let signature = lines[0].clone().split("(")
-            sources.insert(signature[0].clone(),body(lines,cuda))
+            if cuda || signature[0]==wanted { sources.insert(signature[0].clone(),body(lines,cuda)) }
         }
     }
     let output = prelude(cuda,k)
     output.push(helpers(std.sys.Fs.read_text("math.blood")?,cuda,!cuda && k==11))
-    for j in 0..18 {
-        if !cuda && k!=j { continue }
-        output.push(entry(cuda,j))
+    if !cuda {
+        if k>=18 {
+            output.push(helpers(std.sys.Fs.read_text("tile_math.blood")?,false,false))
+            output.push(helpers(std.sys.Fs.read_text("vk_math.blood")?,false,false))
+            if k==71 { output.push(helpers(std.sys.Fs.read_text("vk_chunk_math.blood")?,false,false)) }
+        }
+        let .Some(s) = sources.get_view(wanted) else { return 1 }
+        output.push(entry(false,k,s))
+        output.push(s)
+        output.push("}\n")
+        std.sys.Stdio.write_out(output)?
+        return 0
+    }
+    let count = names.len()
+    for j in 0..count {
+        if j==18 {
+            output.push("#if __CUDA_ARCH__ >= 750\n")
+            output.push(helpers(std.sys.Fs.read_text("tile_math.blood")?,true,false))
+            output.push(helpers(std.sys.Fs.read_text("tensor_math.blood")?,true,false))
+        }
         let .Some(s) = sources.get_view(names[j]) else { return 1 }
+        output.push(entry(cuda,j,s))
         output.push(s)
         output.push("}\n")
     }
+    if cuda { output.push("#endif\n") }
     std.sys.Stdio.write_out(output)?
     0
 }

@@ -1,0 +1,360 @@
+namespace kernels
+
+// The cache holds two keys and two values per pair of positions.
+// Keys are packed along head dimensions. Each value pair is packed
+// along time, so one 32-bit read supplies both halves of an MMA operand.
+// A 16-bit store updates just one position even during draft rollback.
+pub fn rotate(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Tile } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let pos: u32 = uint_of(v[0])+slot
+    let width: u32 = p.f
+    let kd: u32 = width*p.e
+    let head: u32 = group_id(t.group,p.m)
+    let key: bool = head>=p.d
+    if key {
+        head -= p.d
+    }
+    let step: u32 = pick(p.l==1,2,1)*width
+    let start: u32 = off+p.a+pick(key,p.d*step+head*width,head*step)
+    let cache: u32 = p.c+pos/2*2*kd
+    let dst: u32 = pick(key,cache+(pos%2)*kd/2,off+p.b)+head*width/2
+    let factor: f32 = choose_real(key,1.0,Tile.round_half(Warp.rsqrt(fp(width))))
+    let biased: bool = p.l==3
+    let param: u32 = pick(key,p.i,p.h)
+    let bias: u32 = param+head*width
+    let scale: u32 = pick(biased,0,param)
+    let gain: f32 = 1.0
+    if scale!=0 {
+        let multi: bool = pos<uint_of(v[5])
+        let norm2: f32 = 0.0
+        if !multi && width==256 {
+            let a: f32 = v[start+t.tid]
+            let b: f32 = v[start+t.tid+128]
+            let lo: f32 = Warp.sum(a*a)
+            let hi: f32 = Warp.sum(b*b)
+            if t.lane==0 {
+                sh[t.warp] = lo
+                sh[t.warp+4] = hi
+            }
+            Warp.sync()
+            if t.lane<8 {
+                norm2 = sh[t.lane]
+            }
+            norm2 = Warp.sum(norm2)
+        } else {
+            let i: u32 = t.tid
+            while i<width && (!multi || t.tid<64) {
+                norm2 = Warp.madd(v[start+i],v[start+i],norm2)
+                i += pick(multi,64,128)
+            }
+            let part: f32 = Warp.sum(norm2)
+            if t.lane==0 {
+                sh[t.warp] = part
+            }
+            Warp.sync()
+            norm2 = (sh[0]+sh[2])+(sh[1]+sh[3])
+        }
+        gain = Warp.rsqrt(norm2/fp(width)+bits(p.k))
+    }
+    let halfw: u32 = p.g/2
+    if t.tid<halfw {
+        let lo: u32 = t.tid
+        let hi: u32 = lo+halfw
+        let a: f32 = v[start+lo]*gain
+        let b: f32 = v[start+hi]*gain
+        if scale!=0 {
+            a *= bits(w[scale+lo])
+            b *= bits(w[scale+hi])
+        }
+        if biased {
+            a += bits(w[bias+lo])
+            b += bits(w[bias+hi])
+        }
+        let theta: f32 = std.f32.pow(bits(p.j),-1.0/fp(halfw))
+        let angle: f32 = fp(pos)*std.f32.pow(theta,fp(t.tid))
+        let sn: f32 = std.f32.sin(angle)
+        let cs: f32 = std.f32.cos(angle)
+        let lower: f32 = a*cs-b*sn
+        let upper: f32 = Warp.madd(b,cs,Tile.mul(a,sn))
+        if biased {
+            upper = Warp.madd(a,sn,Tile.mul(b,cs))
+        }
+        Tile.store_half(mut v,2*dst+lo,Tile.round_half(lower)*factor)
+        Tile.store_half(mut v,2*dst+hi,Tile.round_half(upper)*factor)
+    }
+    let j: u32 = p.g+t.tid
+    while j<width {
+        let x: f32 = v[start+j]*gain
+        if scale!=0 {
+            x *= bits(w[scale+j])
+        }
+        if biased {
+            x += bits(w[bias+j])
+        }
+        Tile.store_half(mut v,2*dst+j,Tile.round_half(x)*factor)
+        j += 128
+    }
+    if key {
+        j = t.tid
+        while j<width {
+            let x: f32 = v[start+kd+j]
+            if biased {
+                x += bits(w[p.k+head*width+j])
+            }
+            Tile.store_half(mut v,2*(cache+kd+head*width+j)+pos%2,x)
+            j += 128
+        }
+    }
+}
+
+// One block per head. Scratch words 0..127 contain the masked scores,
+// 128..135 hold the local softmax maxima and sums, 136..1159 store
+// up to four half-precision products converted back to FP32.
+pub fn flash(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp, Tile } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let group: u32 = group_id(t.group,p.m)
+    let pos: u32 = uint_of(v[0])+slot
+    let width: u32 = pick(t.kind==23 || t.kind==40 || t.kind==44,128,256)
+    let wide: bool = t.kind==40 || t.kind==41 || t.kind==44
+    let kd: u32 = p.e*width
+    let query: u32 = off+p.a+group*width/2
+    let kv: u32 = p.b+group/(p.d/p.e)*width
+    let row: u32 = t.lane/4
+    let col: u32 = t.lane%4
+    let np: u32 = pick(t.kind>=40,2,4)
+    // The 128-channel, 16-column MMA uses 16 columns per warp.
+    // The softmax has the wide lane layout but four partial sums.
+    if t.kind==44 {
+        let fold: u32 = pick(p.d<=p.e,1,pick(p.d<=2*p.e,2,pick(p.d<=4*p.e,4,8)))
+        np = pick(uint_of(v[6])*fold<=16,4,2)
+    }
+    if t.kind==43 && uint_of(v[6])==2 {
+        np = 4
+    }
+    let span: u32 = pick(width==256 || wide,64,128)
+    let total: f32 = 0.0
+    let all: [f32;2] = [0.0;2]
+    let peak: f32 = -3.4028234e38
+    let tile: u32 = pos/span+1
+    let base: u32 = 0
+    let work: u32 = 1
+    let parts: u32 = 1
+    if tile>1 {
+        // Match the key tiles assigned to one resident block. Draft
+        // rows represent independent one-token calls to the model.
+        let length: u32 = uint_max(1,uint_of(v[6]))
+        let at: u32 = pick(length==1,0,uint_of(v[2])+slot)
+        let ratio: u32 = p.d/p.e
+        let gqa: u32 = pick(ratio<=1,1,pick(ratio<=2,2,pick(ratio<=4,4,8)))
+        let batch: u32 = pick(length*gqa<=8,8,pick(length*gqa<=16,16,32))/gqa
+        let columns: u32 = (length+batch-1)/batch
+        let heads: u32 = (ratio+gqa-1)/gqa
+        let queries: u32 = p.e*heads*columns
+        let keys: u32 = (pos-at+length+255)/256*(256/span)
+        let capacity: u32 = p.k*pick(width==128 && wide,2,1)
+        let waves: u32 = (queries+capacity-1)/capacity
+        base = ((group/ratio*heads+group%ratio/gqa)*columns+at/batch)*keys
+        work = queries*keys
+        parts = uint_min(capacity,work)
+        if queries*4>=waves*capacity*3 {
+            parts = queries
+        }
+        if 100*(parts%queries)/parts<=5 {
+            parts = parts/queries*queries
+        }
+    }
+    // Within a block visit keys in ascending order. Combine complete
+    // partial blocks in descending order using FP32 normalization.
+    while tile>0 {
+        let last: u32 = tile
+        tile -= 1
+        if work!=parts {
+            let part: u32 = ((base+last)*parts-1)/work
+            tile = uint_max(base,part*work/parts)-base
+        }
+        let previous: f32 = -1.0e25
+        let accumulated: f32 = 0.0
+        let it: u32 = tile
+        while it<last {
+            let block: u32 = it*span
+            for stripe in 0..2u32 {
+                let k: u32 = t.warp*16+stripe*64
+                if k<span {
+                    let key: u32 = block+k+row
+                    let a: f32 = 0.0
+                    let b: f32 = 0.0
+                    let c: f32 = 0.0
+                    let d: f32 = 0.0
+                    if block+k<=pos {
+                        for j in 0..32u32 {
+                            if j*8<width {
+                                let i: u32 = j*4+col
+                                let at: u32 = p.b+(kv-p.b)/2+key/2*2*kd+(key%2)*kd/2+i
+                                let x: u32 = 0
+                                let y: u32 = 0
+                                if key<=pos {
+                                    x = word(v[at])
+                                }
+                                if key+8<=pos {
+                                    y = word(v[at+8*kd])
+                                }
+                                let score: Quad = Tile.float_mma(x,y,word(v[query+i]),a,b,c,d)
+                                a = score.x
+                                b = score.y
+                                c = score.z
+                                d = score.w
+                            }
+                        }
+                    }
+                    if col==0 {
+                        sh[k+row] = choose_real(key<=pos,a,-3.4028234e38)
+                        sh[k+row+8] = choose_real(key+8<=pos,c,-3.4028234e38)
+                    }
+                }
+            }
+            Warp.sync()
+            if t.warp<np {
+                let m: f32 = -1.0e25
+                for stripe in 0..2u32 {
+                    let k: u32 = t.warp*16+stripe*16*np
+                    if k<span {
+                        m = largest(m,sh[k+row]+2.0793)
+                        m = largest(m,sh[k+row+8]+2.0793)
+                    }
+                }
+                m = largest(Warp.maximum(m),previous)
+                let ds: f32 = 0.0
+                for stripe in 0..2u32 {
+                    let k: u32 = t.warp*16+stripe*16*np
+                    if k<span {
+                        if wide {
+                            for h in 0..4u32 {
+                                ds += std.f32.exp(sh[k+2*col+h/2*8+h%2]-m)
+                            }
+                        } else {
+                            ds += std.f32.exp(sh[k+row]-m)
+                            ds += std.f32.exp(sh[k+row+8]-m)
+                        }
+                    }
+                }
+                let factor: f32 = choose_real(previous-m>=-20.0,std.f32.exp(previous-m),0.0)
+                accumulated = Warp.madd(factor,accumulated,ds)
+                ds = accumulated
+                if wide {
+                    ds += Tile.shuffle(ds,2)
+                    ds += Tile.shuffle(ds,1)
+                } else {
+                    ds += Tile.shuffle(ds,16)
+                    ds += Tile.shuffle(ds,8)
+                    ds += Tile.shuffle(ds,4)
+                }
+                if t.lane==0 {
+                    sh[128+t.warp] = m
+                    sh[132+t.warp] = ds
+                }
+                Tile.sync_lanes()
+                for stripe in 0..2u32 {
+                    let k: u32 = t.warp*16+stripe*16*np
+                    if k<span && t.lane<16 {
+                        sh[k+t.lane] = Tile.round_half(std.f32.exp(sh[k+t.lane]-m))
+                    }
+                }
+            }
+            Warp.sync()
+            if t.warp<np {
+                for j in 0..16u32 {
+                    if j*16<width {
+                        let a: u32 = 0
+                        let b: u32 = 0
+                        if it>tile && col==0 {
+                            let ix: u32 = 136+t.warp*256+16*j+row
+                            let diff: f32 = previous-sh[128+t.warp]
+                            let scale: f32 = choose_real(diff>=-20.0,Tile.round_half(std.f32.exp(diff)),0.0)
+                            a = Tile.pair(scale*sh[ix],0.0)
+                            b = Tile.pair(scale*sh[ix+8],0.0)
+                        }
+                        for stripe in 0..2u32 {
+                            let k: u32 = t.warp*16+stripe*16*np
+                            if k<span && block+k<=pos {
+                                for h in 0..2u32 {
+                                    let token: u32 = block+k+8*h+2*col
+                                    let at: u32 = kv+(token+1)*kd+16*j+row
+                                    let x: u32 = 0
+                                    let y: u32 = 0
+                                    if token<=pos {
+                                        let mask: u32 = pick(token+1<=pos,4294967295,65535)
+                                        x = word(v[at])&mask
+                                        y = word(v[at+8])&mask
+                                    }
+                                    let z: u32 = Tile.pair(sh[k+8*h+2*col],sh[k+8*h+2*col+1])
+                                    let prod: Words = Tile.half_mma(x,y,z,a,b)
+                                    a = prod.x
+                                    b = prod.y
+                                }
+                            }
+                        }
+                        if col==0 {
+                            let out: u32 = 136+t.warp*256+16*j+row
+                            sh[out] = Warp.half(a)
+                            sh[out+8] = Warp.half(b)
+                        }
+                    }
+                }
+            }
+            Warp.sync()
+            if t.warp<np {
+                previous = sh[128+t.warp]
+            }
+            it += 1
+        }
+        let m: f32 = largest(sh[128],sh[129])
+        if np==4 {
+            m = largest(m,largest(sh[130],sh[131]))
+        }
+        let d: [f32;4] = [0.0;4]
+        let factor: [f32;4] = [0.0;4]
+        for z in 0..4u32 {
+            if z<np {
+                factor[z] = std.f32.exp(sh[128+z]-m)
+                d[z] = Tile.mul(sh[132+z],factor[z])
+            }
+        }
+        let denom: f32 = (d[0]+d[2])+(d[1]+d[3])
+        let combined: f32 = largest(peak,m)
+        let old_scale: f32 = choose_real(peak-combined>=-20.0,std.f32.exp(peak-combined),0.0)
+        let new_scale: f32 = choose_real(m-combined>=-20.0,std.f32.exp(m-combined),0.0)
+        total = Warp.madd(total,old_scale,Tile.mul(denom,new_scale))
+        for j in 0..2u32 {
+            let i: u32 = t.tid+j*128
+            if i<width {
+                let sum: f32 = 0.0
+                for z in 0..4u32 {
+                    if z<np {
+                        sum = Warp.madd(sh[136+z*256+i],factor[z],sum)
+                    }
+                }
+                all[j] = Warp.madd(all[j],old_scale,Tile.mul(sum,new_scale))
+            }
+        }
+        peak = combined
+        Warp.sync()
+    }
+    for j in 0..2u32 {
+        let i: u32 = t.tid+j*128
+        if i<width {
+            let y: f32 = all[j]/total
+            if p.g!=0 {
+                y *= sigmoid(v[off+p.g+(2*group+1)*width+i])
+            }
+            quantize(mut v,off+p.c,pick(p.m==31,p.j,0),slot,group*width+i,y)
+        }
+    }
+}

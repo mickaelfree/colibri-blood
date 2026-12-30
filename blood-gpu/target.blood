@@ -5,6 +5,36 @@ namespace kernels
 priv const CUDA: str = r#"
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
+#define ROUND_HALF(x) __half2float(__float2half(x))
+#define ROUND_BYTE(x) uint(int(roundf(x)))
+#define FP4(w,i) (*reinterpret_cast<const float4*>((w)+(i)))
+#define WORDS(w,i) (*reinterpret_cast<const uint2*>((w)+(i)))
+#define STORE4(v,i,x) (*reinterpret_cast<float4*>((v)+(i))=(x))
+#define STORE_HALF(v,i,x) (reinterpret_cast<half*>(v)[i]=__float2half(x))
+#define LANE(x,i) __shfl_sync(0xffffffffu,(x),(i))
+#define DOT(x,y,c) __dp4a(int(x),int(y),int(c))
+__device__ __forceinline__ uint pair16(float x,float y) {
+    half2 h=__floats2half2_rn(x,y);
+    return __half_as_ushort(h.x) | (uint(__half_as_ushort(h.y))<<16);
+}
+#if __CUDA_ARCH__ >= 750
+__device__ __forceinline__ int2 mma_i8(uint a,uint b,int x,int y) {
+    asm("mma.sync.aligned.m8n8k16.row.col.s32.s8.s8.s32 {%0,%1},{%2},{%3},{%0,%1};"
+        :"+r"(x),"+r"(y):"r"(a),"r"(b));
+    return make_int2(x,y);
+}
+__device__ __forceinline__ float4 mma_f32(uint a,uint b,uint c,float x,float y,float z,float w) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32 {%0,%1,%2,%3},{%4,%5},{%6},{%0,%1,%2,%3};"
+        :"+f"(x),"+f"(y),"+f"(z),"+f"(w):"r"(a),"r"(b),"r"(c));
+    return make_float4(x,y,z,w);
+}
+__device__ __forceinline__ uint2 mma_f16(uint a,uint b,uint c,uint x,uint y) {
+    asm("mma.sync.aligned.m16n8k8.row.col.f16.f16.f16.f16 {%0,%1},{%2,%3},{%4},{%0,%1};"
+        :"+r"(x),"+r"(y):"r"(a),"r"(b),"r"(c));
+    return make_uint2(x,y);
+}
+#endif
+
 struct Op { uint kind, groups, a,b,c,d,e,f,g,h,i,j,k,l,m,n; };
 static_assert(sizeof(Op)==64, "Blood command layout");
 #define SYNC() __syncthreads()
@@ -21,6 +51,7 @@ layout(set=0,binding=0,std430) buffer Model { uint w[]; };
 layout(set=0,binding=1,std430) buffer Vectors { float v[]; };
 #define BYTE(w,i) bitfieldExtract((w)[(i)>>2u],int(((i)&3u)*8u),8)
 #define HALF(val) unpackHalf2x16(val).x
+#define ROUND_HALF(val) unpackHalf2x16(packHalf2x16(vec2(val,0.0))).x
 #define SYNC() barrier()
 #define IS_BAD(x) (isnan(x)||isinf(x))
 "#
@@ -36,7 +67,8 @@ layout(set=0,binding=1,std430) readonly buffer Quads { vec4 quads[]; };
 "#
 
 priv fn shared_count(k: u64) -> u64 {
-    match k { 5 => 4100, 9 | 10 => 8, 11 => 128, _ => 4 }
+    match k { 5 => 4100, 9 | 10 | 22 => 8, 11 | 25 | 27 => 128,
+        20 => 32, 23 | 24 | 40 | 41 | 43 | 44 => 1160, _ => 4 }
 }
 
 priv fn prelude(cuda: bool, k: u64) -> str {
@@ -61,21 +93,26 @@ priv fn prelude(cuda: bool, k: u64) -> str {
         head.push("#define subgroupAdd(x) (x)\nlayout(local_size_x=64) in;\n")
         head.push("layout(push_constant) uniform Op { uint a,b,c,d; } p;\n")
     } else {
-        head.push(SUBGROUPS)
-        head.push("layout(local_size_x=128) in;\n")
+        if k>=18 { head = vk_extensions(k) }
+        head.push(if k==58 { SUBGROUPS.replace("readonly buffer Quads","buffer Quads") } else { SUBGROUPS })
+        head.push("layout(local_size_x=${vk_local_size(k)}) in;\n")
         head.push("layout(push_constant) uniform Op { uint kind,groups,a,b,c,d,e,f,g,h,i,j,k,l,m,n; } p;\n")
     }
     head.push(VULKAN)
-    head.push("shared float sh[${shared_count(k)}];\n")
+    if k>=18 { head.push(SPIRV_VECTOR) }
+    let count = if k>=18 { vk_shared(k) } else { shared_count(k) }
+    head.push("shared float sh[$count];\n")
     move head
 }
 
-priv fn entry(cuda: bool, k: u64) -> str {
+priv fn entry(cuda: bool, k: u64, source: str) -> str {
     let code = ""
     if cuda {
-        code.push("extern \"C\" __global__ void graph_v2_$k(Op p,uint *__restrict__ w,float *__restrict__ v) {\n")
-        if k==2 || (k>=4 && k<=6) || (k>=8 && k<=11) { code.push("    __shared__ float sh[${shared_count(k)}];\n") }
-        if k==3 { code.push("    uint gid=blockIdx.x,tid=threadIdx.x;\n") } else { code.push("    uint gid=blockIdx.x,tid=threadIdx.x,wid=tid/32u,lid=tid%32u;\n") }
+        code.push("extern \"C\" __global__ void graph_v3_$k(Op p,uint *__restrict__ w,float *__restrict__ v) {\n")
+        if k==2 || (k>=4 && k<=6) || (k>=8 && k<=11) || (k>=18 && shared_count(k)>4) { code.push("    __shared__ float sh[${shared_count(k)}];\n") }
+        code.push("    uint gid=blockIdx.x,tid=threadIdx.x;\n")
+        if source.contains("wid") { code.push("    uint wid=tid/32u;\n") }
+        if source.contains("lid") { code.push("    uint lid=tid%32u;\n") }
     } else {
         code.push("void main() {\n    uint gid=gl_WorkGroupID.x+gl_WorkGroupID.y*gl_NumWorkGroups.x;\n")
         if k == 11 {
@@ -86,13 +123,23 @@ priv fn entry(cuda: bool, k: u64) -> str {
         }
     }
     code.push("    const uint K=${k}u;\n")
-    if cuda { code.push("    (void)gid; (void)tid; (void)K;\n") }
+    if cuda {
+        code.push("    (void)gid; (void)tid; (void)K;\n")
+    }
     move code
 }
 
 priv fn spelling(token: str, cuda: bool) -> str {
     match token {
-        "u32" => "uint", "f32" => "float",
+        "u32" => "uint", "f32" => "float", "i32" => "int", "Words" => if cuda { "uint2" } else { "uvec2" }, "Dots" => "int2",
+        "Tile.sync_lanes" => "__syncwarp", "Tile.mul" => if cuda { "__fmul_rn" } else { "ROUND_MUL" },
+        "Tile.round_even" => if cuda { "nearbyintf" } else { "roundEven" },
+        "Tile.round_byte" => "ROUND_BYTE", "Tile.round_half" => "ROUND_HALF",
+        "Tile.pair" => if cuda { "pair16" } else { "PAIR16" }, "Tile.log1p" => "log1pf",
+        "Tile.shuffle" => "XOR", "Tile.lane" => "LANE", "Tile.words" => "WORDS",
+        "Tile.floats" => "FP4", "Tile.store_quad" => "STORE4", "Tile.store_half" => "STORE_HALF",
+        "Tile.dot" => "DOT", "Tile.int_mma" => "mma_i8", "Tile.float_mma" => "mma_f32",
+        "Tile.half_mma" => "mma_f16",
         "Quad" => if cuda { "float4" } else { "vec4" },
         "t.cuda" => if cuda { "true" } else { "false" },
         "t.kind" => "K", "t.group" => "gid", "t.tid" => "tid", "t.lane" => "lid", "t.warp" => "wid",
@@ -111,6 +158,6 @@ priv fn spelling(token: str, cuda: bool) -> str {
         "std.f32.cos" => if cuda { "cosf" } else { "cos" },
         "std.num.max" => if cuda { "fmaxf" } else { "max" },
         "std.f32.from_bits" => if cuda { "__uint_as_float" } else { "uintBitsToFloat" },
-        _ => token.clone()
+        _ => if token.starts_with("Spv.") { vk_symbol(token) } else { token.clone() }
     }
 }

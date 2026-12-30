@@ -1,0 +1,46 @@
+namespace colibri
+
+// A recurrent model has a separate final checkpoint batch. Track both
+// boundaries in absolute positions so later chat turns use their own
+// geometry. This metadata never comes from predicted token values.
+priv fn start_prompt(mut m: Model, length: u64) -> u64 {
+    if m.gg.is_empty() || !m.gg[0].graph { return 0 }
+    let d = std.hot.box_take<Device>(m.device)
+    m.tensor = d.tensor
+    d.prompt_start = m.position
+    d.prompt_end = m.position+length
+    d.tail = checkpoint_tail(d.tensor && m.config.arch=="qwen35",length)
+    let limit = vector_limit(d.cuda,d.vk.stream_k)
+    std.hot.box_put(m.device,move d)
+    limit
+}
+
+priv fn tensor_prompt(mut m: Model, files: [std.ReadMap], ids: [u64], predict: bool)
+    -> u64 needs { Gpu } fails { Problem } {
+    let c = m.config
+    let t = gg_tensor(m.gg[0].file,"token_embd.weight",[c.dim,c.vocab])?
+    let stride = gg_bytes(t.dtype,c.dim)?
+    let at: u64 = 0
+    let next: u64 = 0
+    while at<ids.len() {
+        let n = std.num.min(32,ids.len()-at)
+        let x = Vec.with_capacity<f32>(c.dim*n)
+        for id in ids[at..at+n] {
+            if id>=c.vocab { fail Problem { message: "token outside vocabulary" } }
+            let bytes=mapped(files,t.file,t.offset+stride*id,stride)?
+            x.append_copy(gg_decode(bytes,t.dtype,c.dim)?)
+        }
+        let answer: [u32;1]=[0]
+        let last = predict && at+n==ids.len()
+        gpu_step(m.device,x,m.position,last,mut answer)?
+        if last {
+            next=answer[0].to_u64()
+            if m.gg[0].sampling.ignore_eos {
+                next=filtered_token(m.device,c.vocab,0,next,m.gg[0].markers)?
+            }
+        }
+        m.position+=n
+        at+=n
+    }
+    next
+}

@@ -1,0 +1,100 @@
+namespace kernels
+
+// The convolution keeps the last eight inputs so a rejected lookup draft
+// can roll back up to three steps. The first 2*nk groups are Q and K.
+pub fn conv(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let count: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    let pos: u32 = uint_of(v[0])
+    let i: u32 = t.group*128+t.tid
+    let r: u32 = 0
+    while r<count {
+        let at: u32 = p.a+i+r*p.n
+        let now: u32 = pos+r
+        let x: f32 = v[at]
+        v[p.c+now%8*p.d+i] = x
+        let y: f32 = 0.0
+        for j in 0..4u32 {
+            let prev: f32 = 0.0
+            if j==3 {
+                prev = x
+            } else if now>=3-j {
+                prev = v[p.c+(now+5+j)%8*p.d+i]
+            }
+            y = Warp.madd(prev,bits(w[p.b+4*i+j]),y)
+        }
+        y = silu(y)
+        if t.group < 2*p.e {
+            let norm2: f32 = square_norm_128(mut sh,t.tid,y)
+            y = (y*Warp.rsqrt(norm2/128.0+0.000001/128.0))*0.08838834765
+            Warp.sync()
+        }
+        v[at] = y
+        r += 1
+    }
+}
+
+// One octet of lanes owns one column of the recurrent state. Apply the
+// decay after the dot product, and scale the result after the Q reduction.
+// Each committed state has a ring slot for speculative rollback.
+pub fn delta(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Warp, Tile } {
+    let pos: u32 = uint_of(v[0])
+    let count: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    let row: u32 = t.group*16+t.tid/8
+    let lane: u32 = t.lane%8
+    let h: u32 = row/128
+    let state: u32 = p.f+row*128
+    let span: u32 = p.i*128
+    let old: [f32;16] = [0.0;16]
+    if pos>0 {
+        for j in 0..16u32 {
+            old[j] = v[state+(pos-1)%4*span+lane+j*8]
+        }
+    }
+    let r: u32 = 0
+    while r<count {
+        let off: u32 = r*p.n
+        let q: u32 = off+p.a+(h%p.h)*128
+        let key: u32 = q+p.h*128
+        let u: f32 = v[off+p.b+h]+bits(w[p.d+h])
+        let soft: f32 = u
+        if u<=20.0 {
+            soft = Tile.log1p(std.f32.exp(u))
+        }
+        let forget: f32 = std.f32.exp(bits(w[p.e+h])*soft)
+        let rate: f32 = sigmoid(v[off+p.c+h])
+        let prev: f32 = 0.0
+        let k: [f32;16] = [0.0;16]
+        for j in 0..16u32 {
+            k[j] = v[key+lane+j*8]
+            prev = Warp.madd(k[j],old[j],prev)
+        }
+        let change: f32 = rate*(v[off+p.a+2*p.h*128+row]-forget*octet_sum(prev))
+        let result: f32 = 0.0
+        for j in 0..16u32 {
+            let at: u32 = lane+j*8
+            old[j] = Warp.madd(forget,old[j],Tile.mul(change,k[j]))
+            v[state+(pos+r)%4*span+at] = old[j]
+            result = Warp.madd(v[q+at],old[j],result)
+        }
+        result = octet_sum(result)
+        if lane==0 {
+            v[off+p.g+row] = result*0.08838834765
+        }
+        r += 1
+    }
+}
+
+pub fn rms_gate(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Tile } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let i: u32 = group_id(t.group,p.m)*128+t.tid
+    let x: f32 = v[off+p.a+i]
+    let z: f32 = v[off+p.c+i]
+    let norm2: f32 = square_norm_128(mut sh,t.tid,x)
+    let y: f32 = x*Warp.rsqrt(norm2/128.0+bits(p.d))*bits(w[p.b+t.tid])*silu(z)
+    Warp.sync()
+    quantize(mut v,off+p.a,pick(p.m==31,p.j,0),slot,i,y)
+}

@@ -1,7 +1,9 @@
 namespace colibri
 
+priv const CUDA_PROGRAMS: u64 = 45
+
 priv struct CuApi {
-    cuInit: u64 = 0, cuDeviceGet: u64 = 0, cuDevicePrimaryCtxRetain: u64 = 0,
+    cuDeviceGetAttribute: u64 = 0, cuInit: u64 = 0, cuDeviceGet: u64 = 0, cuDevicePrimaryCtxRetain: u64 = 0,
     cuDevicePrimaryCtxRelease_v2: u64 = 0, cuCtxSetCurrent: u64 = 0, cuModuleLoad: u64 = 0,
     cuModuleGetFunction: u64 = 0, cuModuleUnload: u64 = 0, cuStreamCreate: u64 = 0,
     cuStreamSynchronize: u64 = 0, cuStreamDestroy_v2: u64 = 0, cuMemGetInfo_v2: u64 = 0,
@@ -16,6 +18,7 @@ priv struct CuApi {
 priv fn cuda_api(lib: u64) -> CuApi needs { Gpu } fails { Problem } {
     CuApi {
         cuInit: load_entry(lib,c"cuInit")?,
+        cuDeviceGetAttribute: load_entry(lib,c"cuDeviceGetAttribute")?,
         cuDeviceGet: load_entry(lib,c"cuDeviceGet")?,
         cuDevicePrimaryCtxRetain: load_entry(lib,c"cuDevicePrimaryCtxRetain")?,
         cuDevicePrimaryCtxRelease_v2: load_entry(lib,c"cuDevicePrimaryCtxRelease_v2")?,
@@ -48,7 +51,7 @@ priv fn cuda_api(lib: u64) -> CuApi needs { Gpu } fails { Problem } {
 
 priv struct Cuda {
     api: CuApi = CuApi {}, index: i32 = 0, ctx: u64 = 0, module: u64 = 0, stream: u64 = 0,
-    host: u64 = 0, functions: Vec<u64> = [], graphs: Vec<u64> = []
+    sms: u64 = 0, host: u64 = 0, functions: Vec<u64> = [], graphs: Vec<u64> = []
 }
 
 priv fn cu_open(mut d: Device, dir: str) needs { Gpu } fails { Problem } {
@@ -58,14 +61,21 @@ priv fn cu_open(mut d: Device, dir: str) needs { Gpu } fails { Problem } {
     check_driver(Gpu.device(a.cuDeviceGet,mut d.cu.index,0),"cuDeviceGet")?
     check_driver(Gpu.retain(a.cuDevicePrimaryCtxRetain,mut d.cu.ctx,d.cu.index),"cuDevicePrimaryCtxRetain")?
     check_driver(Gpu.single(a.cuCtxSetCurrent,d.cu.ctx),"cuCtxSetCurrent")?
+    let sms: i32 = 0
+    check_driver(Gpu.attribute(a.cuDeviceGetAttribute,mut sms,16,d.cu.index),"cuDeviceGetAttribute multiprocessors")?
+    if sms > 0 { d.cu.sms = sms.to_u64() }
     provide { std.mem.Arena } {
         let path = std.ffi.CStr.from_str(std.path.join(dir,"colibri-cuda.fatbin")) ??
             fail Problem { message: "invalid CUDA program path" }
         check_driver(Gpu.module(a.cuModuleLoad,mut d.cu.module,path),"cuModuleLoad colibri-cuda.fatbin")?
-        for i in 0..18 {
-            let name = std.ffi.CStr.from_str("graph_v2_$i") ?? fail Problem { message: "invalid kernel name" }
+        // The extra entries are compiled only for sm_75 or newer.
+        // On an older target the original 18 kernels are still usable.
+        for i in 0..CUDA_PROGRAMS {
+            let name = std.ffi.CStr.from_str("graph_v3_$i") ?? fail Problem { message: "invalid kernel name" }
             let address: u64 = 0
-            check_driver(Gpu.function(a.cuModuleGetFunction,mut address,d.cu.module,name),"cuModuleGetFunction $i")?
+            let rc = Gpu.function(a.cuModuleGetFunction,mut address,d.cu.module,name)
+            if i==18 && rc==500 { break }
+            check_driver(rc,"cuModuleGetFunction $i")?
             d.cu.functions.push(address)
         }
     }
@@ -95,7 +105,8 @@ priv fn cu_prepare(mut d: Device, size: u64) needs { Gpu } fails { Problem } {
     let total: u64 = 0
     check_driver(Gpu.mem_info(d.cu.api.cuMemGetInfo_v2,mut available,mut total),"cuMemGetInfo")?
     if size+TILE > available { fail Problem { message: "insufficient CUDA memory for resident graph" } }
-    check_driver(Gpu.pinned(d.cu.api.cuMemHostAlloc,mut d.cu.host,(4*d.dim+8)*4,0),"cuMemHostAlloc")?
+    let rows: u64 = if d.tensor { 32 } else { 4 }
+    check_driver(Gpu.pinned(d.cu.api.cuMemHostAlloc,mut d.cu.host,(rows*d.dim+8)*4,0),"cuMemHostAlloc")?
 }
 
 priv fn cu_alloc(d: Device, size: u64) -> Buffer needs { Gpu } fails { Problem } {
@@ -165,18 +176,22 @@ priv fn capture_ops(d: Device, commands: [u32], mode: u64) needs { Gpu } fails {
     let v=d.scratch.handle
     let stream=d.cu.stream
     check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v,host,(d.dim+8)*4,stream),"capture input")?
-    if mode>=2 {
-        for r in 1..4 {
+    let batch = tensor_batch(mode)
+    let many = mode==4 || mode==5
+    let rows: u64 = if many { 32 } else if batch { 4 } else { 1 }
+    if rows>1 {
+        for r in 1..rows {
             check_driver(Gpu.transfer(a.cuMemcpyHtoDAsync_v2,v+(8+r*d.pitch)*4,host+(8+r*d.dim)*4,
                 d.dim*4,stream),"capture batch input")?
         }
     }
     for i in 0..commands.len()/16 {
-        let op=shape_op(commands[i*16..i*16+16],mode>=2,d.pitch)
+        let cmd = commands[i*16..i*16+16]
+        let op = if d.tensor { tensor_op(cmd,mode,d.pitch,d.logits,d.cu.sms) } else { shape_op(cmd,batch,d.pitch) }
         cu_dispatch(d,d.weights,op)?
     }
-    if mode%2==1 {
-        let n: u64=if mode>=2 { 16 } else { 4 }
+    if mode%2==1 || mode>=6 {
+        let n: u64=if batch { 16 } else { 4 }
         check_driver(Gpu.transfer(a.cuMemcpyDtoHAsync_v2,host+4,v+4,n,stream),"capture output")?
     }
 }

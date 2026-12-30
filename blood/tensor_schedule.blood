@@ -1,0 +1,164 @@
+namespace colibri
+
+// A fused up/gate tile covers 64 rows. Other tiles cover 128.
+// Match the reduction tree of the CUDA kernel at the actual SM count.
+// At high occupancy there is no split across the inner dimension.
+priv fn occupied(tiles: u64, sms: u64) -> bool {
+    let waves = (tiles+sms-1)/sms
+    100*tiles >= 90*sms*waves
+}
+
+priv fn partitions(rows: u64, cols: u64, gated: bool, sms: u64) -> u32 {
+    let tiles = (rows+127)/128
+    if occupied(tiles,sms) || (gated && occupied((rows+63)/64,sms)) { return tiles.to_u32() }
+    std.num.min(sms,tiles*(cols/256)).to_u32()
+}
+
+// Modes 0/1 and 2/3 are single-token and four-row decode.
+// Modes 4/5 process 1..32 active prompt rows. Modes 6/7 handle
+// two to four prompt columns with four K partitions. Modes 8/9
+// have five to eight prompt columns and only two K partitions.
+priv fn tensor_batch(mode: u64) -> bool {
+    mode==2 || mode==3 || mode==7 || mode==9
+}
+
+// Turing tiles cover 8, 16 or 32 queries counting all query heads
+// sharing a KV head. The 16-query, 256-channel kernel uses the smaller
+// softmax reduction with two subgroups of values.
+priv fn cuda_attention(mode: u64, q: u32, kv: u32, width: u32) -> u32 {
+    let wide = (mode>=4 && mode<=5) || (mode>=8 && q>kv) || (mode>=6 && q>2*kv)
+    if width==256 && (mode==6 || mode==7) && q>2*kv && q<=4*kv { return 43 }
+    if width==256 { return if wide { 41 } else { 24 } }
+    if !wide { return 23 }
+    // Only the following groups can contain a 16-column 128-wide tile.
+    if (mode>=4 && mode<=5 && q==kv) || (mode>=8 && q<=2*kv) || mode==6 || mode==7 { 44 } else { 40 }
+}
+
+test "attention tile width depends on GQA and the segment" {
+    assert cuda_attention(7,16,8,128)==23 && cuda_attention(9,16,8,128)==44
+    assert cuda_attention(7,12,2,128)==44 && cuda_attention(3,12,2,128)==23
+    assert cuda_attention(4,16,8,128)==40 && cuda_attention(8,12,2,128)==40
+    assert cuda_attention(6,8,2,256)==43 && cuda_attention(1,8,2,256)==24
+}
+
+priv fn tensor_op(cmd: [u32], mode: u64, pitch: u64, logits: u64, sms: u64) -> [u32;16] {
+    let batch = tensor_batch(mode)
+    let many = mode==4 || mode==5
+    let op = shape_op(cmd,false,pitch)
+    let k = cmd[0]
+    let last = cmd[13]==1 && (k==1 || k==2 || k==3 || k>=12)
+    let big = many && !last && k!=9 && k!=10
+    op[14] = if big { 31 } else if batch { 3 } else { 0 }
+    if k>=12 {
+        if big {
+            op[0] = 34+k-12
+            op[1] = (cmd[6]+31)/32*2
+            let gated = cmd[9]!=0
+            op[9] = partitions(cmd[7].to_u64(),cmd[5].to_u64(),gated,sms)
+            op[10] = partitions(cmd[8].to_u64(),cmd[5].to_u64(),gated,sms)
+            op[11] = logits.to_u32()
+            op[12] = sms.to_u32()
+            op[13] = if gated { 1 } else { 0 }
+        } else {
+            let code: u32 = if (mode==6 || mode==7) && !last { 37 } else if batch { 31 } else { 28 }
+            op[0] = code+k-12
+            op[1] = (cmd[6]+7)/8
+        }
+    } else if k<9 {
+        op[0] = match k {
+            1 => if mode>=8 { 42 } else { 19 }, 2 => 20, 3 => 21, 4 => 22,
+            5 => cuda_attention(mode,cmd[5],cmd[6],cmd[7]),
+            6 => 25, 7 => 26, _ => 27
+        }
+        if k==2 && many && cmd[8]==1 { op[9]=1 }
+        if big && (k==2 || k==3 || k==5 || k==8) { op[11]=logits.to_u32() }
+        if k==5 { op[12]=sms.to_u32() }
+        if k==7 { op[1]=cmd[1]/4 }
+        if k!=6 && k!=7 { op[1]*=op[14]+1 }
+    } else if batch { op[1]*=4 }
+    op
+}
+
+test "fused and split K schedules preserve the original row groups" {
+    assert partitions(3072,1024,true,48)==24
+    assert partitions(8960,1536,true,48)==70
+    assert partitions(3584,1024,true,48)==48
+    assert partitions(1024,1024,false,48)==32
+    assert partitions(3072,1024,true,16)==24
+}
+
+test "the last FFN takes a single row from the prompt tile" {
+    let op: [u32;16] = [2,1,8,1032,2056,100,1024,897988541,1,0,0,0,0,1,0,0]
+    let post=tensor_op(op,5,220000,35000,48)
+    assert post[0]==20 && post[9]==1 && post[14]==0
+    let ffn: [u32;16]=[12,1536,64,2048,4096,1024,6144,3072,3072,1,0,0,0,0,0,0]
+    let mm=tensor_op(ffn,4,220000,35000,48)
+    assert mm[0]==34 && mm[12]==48 && mm[13]==1
+    let max1: [u32;16] = [9,128,35000,200000,151936,0,0,0,0,0,0,0,0,0,0,0]
+    let max2: [u32;16] = [10,1,200000,0,0,0,0,0,0,0,0,0,0,0,0,0]
+    let partial=tensor_op(max1,5,220000,35000,48)
+    let winner=tensor_op(max2,5,220000,35000,48)
+    assert partial[14]==0 && partial[1]==128 && winner[14]==0 && winner[1]==1
+    let lookup=tensor_op(op,3,220000,35000,48)
+    assert lookup[9]==0 && lookup[14]==3 && lookup[1]==4
+}
+
+// Projection and attention splits are relative to the physical batch.
+// A 32-row dispatch never crosses one of its boundaries.
+priv const MICROBATCH: u64 = 512
+
+@derive(Copy)
+priv struct PromptRange { start: u64, end: u64 }
+
+// A recurrent server saves state at the final full microbatch and
+// again before the final four positions. Start that full microbatch
+// at its checkpoint even when the previous piece is shorter than 512.
+priv fn prompt_range(start: u64, end: u64, tail: u64, pos: u64) -> PromptRange {
+    if pos<start || pos>=end { return PromptRange { start: pos, end: pos } }
+    let body=end-tail
+    if pos>=body { return PromptRange { start: body, end } }
+    if tail!=0 && body-start>MICROBATCH {
+        let checkpoint=body-MICROBATCH
+        if pos>=checkpoint { return PromptRange { start: checkpoint, end: body } }
+        body=checkpoint
+    }
+    let first=pos-(pos-start)%MICROBATCH
+    PromptRange { start: first, end: std.num.min(body,first+MICROBATCH) }
+}
+
+priv fn checkpoint_tail(hybrid: bool, length: u64) -> u64 {
+    if hybrid && length>4 { 4 } else { 0 }
+}
+
+// With NV cooperative_matrix2 the narrow matrix path starts at five
+// columns. Other Vulkan drivers still use vector products through eight.
+// CUDA has two distinct vector reduction trees within that range.
+priv fn vector_limit(cuda: bool, narrow: bool) -> u64 {
+    if !cuda && narrow { 4 } else { 8 }
+}
+
+test "matrix selection follows the prompt segment and driver" {
+    assert vector_limit(true,false)==8
+    assert vector_limit(false,true)==4
+    assert vector_limit(false,false)==8
+}
+
+test "prompt geometry respects physical batches and both hybrid checkpoints" {
+    assert checkpoint_tail(true,4)==0 && checkpoint_tail(true,5)==4
+    assert checkpoint_tail(false,640)==0
+    let before=prompt_range(7,650,4,6)
+    let after=prompt_range(7,650,4,650)
+    assert before.start==6 && before.end==6 && after.start==650 && after.end==650
+    let dense=prompt_range(7,650,0,518)
+    assert dense.start==7 && dense.end==519
+    let rest=prompt_range(7,650,0,519)
+    assert rest.start==519 && rest.end==650
+    let partial=prompt_range(7,650,4,133)
+    assert partial.start==7 && partial.end==134
+    let full=prompt_range(7,650,4,134)
+    assert full.start==134 && full.end==646
+    let last=prompt_range(7,650,4,649)
+    assert last.start==646 && last.end==650
+    let long=prompt_range(0,2000,4,1024)
+    assert long.start==1024 && long.end==1484
+}

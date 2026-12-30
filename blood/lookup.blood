@@ -114,6 +114,15 @@ priv fn advance(mut m: Model, files: [std.ReadMap], mut lookup: Lookup, token: u
         let gap = record_distance(lookup.seen) ?? (if lookup.cooldown == 0 { repeat_distance(lookup.seen) } else { 0 })
         if lookup.cooldown != 0 { lookup.cooldown -= 1 }
         if gap != 0 {
+            let width: u64 = 4
+            if m.tensor && m.position%256>252 {
+                let d = std.hot.box_take<Device>(m.device)
+                if !d.cuda {
+                    width = vk_draft_width(m.position,d.width,d.heads,d.kv_heads,d.vk.sms.to_u64())
+                }
+                std.hot.box_put(m.device,move d)
+            }
+            if width==1 { return forward(mut m,files,token,true)? }
             let draft: Vec<u64> = [token]
             let start = lookup.seen.len() - gap
             for i in 0..3 { draft.push(lookup.seen[start + i%gap]) }
@@ -123,7 +132,7 @@ priv fn advance(mut m: Model, files: [std.ReadMap], mut lookup: Lookup, token: u
             // Commit the input now. Advance the position for each verified
             // draft only when consumed, so an early stop also rolls back.
             m.position += 1
-            for i in 1..4 {
+            for i in 1..width {
                 if draft[i] != actual[i-1] { break }
                 lookup.ready.push(actual[i])
             }

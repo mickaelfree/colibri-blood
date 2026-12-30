@@ -1,0 +1,374 @@
+namespace kernels
+
+// A final fused add/RMS reads the last live prompt row before writing
+// slot zero. Its 512-wide partials use a different reduction tree from
+// ordinary layer norms. Preserve the final rounded square at width 1536.
+pub fn vk_rms(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Tile, Warp } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let src: u32 = pick(p.h==1,(uint_of(v[7])-1)*p.n,off)
+    let norm2: f32 = 0.0
+    if p.g==1 {
+        let first: u32 = t.tid
+        while first<p.e/2 {
+            let ix: u32 = first+first/256*256
+            let a: f32 = v[src+p.a+ix]+v[src+p.b+ix]
+            let b: f32 = v[src+p.a+ix+256]+v[src+p.b+ix+256]
+            v[off+p.a+ix] = a
+            v[off+p.a+ix+256] = b
+            let partial: f32 = Warp.sum(Warp.madd(b,b,a*a))
+            if t.lane==0 {
+                sh[first/32] = partial
+            }
+            first += 512
+        }
+        Warp.sync()
+        let part: f32 = 0.0
+        if t.lane<p.e/512 {
+            let k: u32 = t.lane*8
+            part = ((sh[k]+sh[k+4])+(sh[k+2]+sh[k+6]))+((sh[k+1]+sh[k+5])+(sh[k+3]+sh[k+7]))
+        }
+        norm2 = Warp.sum(part)
+    } else {
+        if p.e==1536 {
+            let x: [f32;3] = [0.0;3]
+            for j in 0..3u32 {
+                let k: u32 = t.tid+j*512
+                let a: f32 = v[src+p.a+k]
+                if p.b!=0 {
+                    a += v[src+p.b+k]
+                    v[off+p.a+k] = a
+                }
+                x[j] = a
+            }
+            norm2 = Warp.madd(x[0],x[0],norm2)
+            norm2 = Warp.madd(x[1],x[1],norm2)
+            let square: f32 = Tile.mul(x[2],x[2])
+            norm2 += square
+        } else {
+            let i: u32 = t.tid
+            while i<p.e {
+                let x: f32 = v[src+p.a+i]
+                if p.b!=0 {
+                    x += v[src+p.b+i]
+                    v[off+p.a+i] = x
+                }
+                norm2 = Warp.madd(x,x,norm2)
+                i += 512
+            }
+        }
+        norm2 = Warp.sum(norm2)
+        if t.lane==0 {
+            sh[t.warp] = norm2
+        }
+        Warp.sync()
+        norm2 = 0.0
+        if t.lane<16 {
+            norm2 = sh[t.lane]
+        }
+        norm2 = Warp.sum(norm2)
+    }
+    let gain: f32 = Warp.rsqrt(norm2/fp(p.e)+bits(p.f))
+    let i: u32 = t.tid
+    while i<p.e {
+        let result: f32 = v[off+p.a+i]*gain*bits(w[p.d+i])
+        v[off+p.c+i] = result
+        if p.i!=0 {
+            v[off+p.i+vk_index(i)] = result
+        }
+        i += 512
+    }
+}
+
+pub fn vk_activate(p: Op, t: Thread, mut v: [f32]) {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let j: u32 = slot*p.n+group_id(t.group,p.m)*128+t.tid
+    let z: f32 = v[p.a+j]
+    v[p.a+j] = z*sigmoid(z)*v[p.b+j]
+}
+
+// The key/value history stores two half values per word. Adjacent
+// lanes write complete pairs, including the unrotated tail of Qwen3.5.
+pub fn vk_rotate(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Spv, Tile } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let group: u32 = group_id(t.group,p.m)
+    let pos: u32 = uint_of(v[0])+slot
+    let key: bool = group>=p.d
+    let head: u32 = group
+    if key {
+        head -= p.d
+    }
+    let width: u32 = p.f
+    let kd: u32 = width*p.e
+    let step: u32 = pick(p.l==1,2,1)*width
+    let start: u32 = off+p.a+pick(key,p.d*step+head*width,head*step)
+    let dst: u32 = pick(key,p.c+pos*kd+head*width/2,off+p.b+head*width)
+    let biased: bool = p.l==3
+    let param: u32 = pick(key,p.i,p.h)
+    let bias: u32 = param+head*width
+    let scale: u32 = pick(biased,0,param)
+    let gain: f32 = 1.0
+    if scale!=0 {
+        let j: u32 = t.tid
+        while j<width {
+            let a: f32 = v[start+j]
+            let part: f32 = Warp.sum(a*a)
+            if t.lane==0 {
+                sh[j/32] = part
+            }
+            j += 128
+        }
+        Warp.sync()
+        let norm2: f32 = 0.0
+        if width==256 {
+            if t.lane<8 {
+                norm2 = sh[t.lane]
+            }
+            norm2 = Warp.sum(norm2)
+        } else {
+            norm2 = ((sh[0]+sh[1])+sh[2])+sh[3]
+        }
+        gain = Warp.rsqrt(norm2/fp(width)+bits(p.k))
+    }
+    let halfw: u32 = p.g/2
+    if t.tid<halfw {
+        let lo: u32 = t.tid
+        let hi: u32 = lo+halfw
+        let a: f32 = v[start+lo]*gain
+        let b: f32 = v[start+hi]*gain
+        if scale!=0 {
+            a *= bits(w[scale+lo])
+            b *= bits(w[scale+hi])
+        }
+        if biased {
+            a += bits(w[bias+lo])
+            b += bits(w[bias+hi])
+        }
+        let freq: f32 = Spv.exp2(bits(p.j)*fp(t.tid))
+        if biased {
+            freq = std.f32.pow(bits(p.j),fp(t.tid))
+        }
+        let angle: f32 = fp(pos)*freq
+        let sn: f32 = std.f32.sin(angle)
+        let cs: f32 = std.f32.cos(angle)
+        let x: f32 = a*cs-b*sn
+        let y: f32 = a*sn+b*cs
+        if key {
+            let x2: f32 = Tile.shuffle(x,1)
+            let y2: f32 = Tile.shuffle(y,1)
+            if lo%2==0 {
+                v[dst+lo/2] = bits(Tile.pair(x,x2))
+                v[dst+hi/2] = bits(Tile.pair(y,y2))
+            }
+        } else {
+            v[dst+lo] = x
+            v[dst+hi] = y
+        }
+    }
+    let j: u32 = p.g+t.tid
+    while j<width {
+        let x: f32 = v[start+j]*gain
+        if scale!=0 {
+            x *= bits(w[scale+j])
+        }
+        if biased {
+            x += bits(w[bias+j])
+        }
+        if key {
+            let x2: f32 = Tile.shuffle(x,1)
+            if j%2==0 {
+                v[dst+j/2] = bits(Tile.pair(x,x2))
+            }
+        } else {
+            v[dst+j] = x
+        }
+        j += 128
+    }
+    if key {
+        j = t.tid
+        while j<width {
+            let x: f32 = v[start+kd+j]
+            if biased {
+                x += bits(w[p.k+head*width+j])
+            }
+            let x2: f32 = Tile.shuffle(x,1)
+            if j%2==0 {
+                v[dst+(kd+j)/2] = bits(Tile.pair(x,x2))
+            }
+            j += 128
+        }
+    }
+}
+
+// A subgroup processes every eighth split. Within each split, the
+// running output is rescaled in FP16 before the next value product.
+// Combine completed splits in FP32, then merge the eight partials in
+// subgroup order. Short contexts need only one tile per split.
+pub fn vk_flash(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp, Spv, Tile } {
+    let width: u32 = pick(t.kind%2==0,128,256)
+    let deep: bool = t.kind>=66
+    let slots: u32 = pick(t.kind<24 || t.kind==66 || t.kind==67,1,4)
+    let panels: u32 = pick(t.kind==70,4,2)
+    let tile: u32 = panels*16
+    let length: u32 = pick(deep,uint_of(v[3]),1)
+    let chunks: u32 = width/16
+    let row: u32 = t.lane/4
+    let col: u32 = t.lane%4
+    let groups: u32 = pick(p.m==31,8,1)
+    let head: u32 = t.group/groups
+    let origin: u32 = t.group%groups*4
+    let count: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    if origin>=count {
+        return
+    }
+    let base: u32 = p.b+head/(p.d/p.e)*(width/2)
+    let kd: u32 = width*p.e
+    let first: u32 = uint_of(v[0])+origin
+    let target: u32 = col%slots
+    let pos: u32 = first+target
+    let blocks: u32 = (first+uint_min(slots,count-origin)-1)/tile+1
+    let prev: f32 = -bits(1900671690)
+    let den: f32 = 0.0
+    let vals: [f32;32] = [0.0;32]
+    let running: [f32;32] = [0.0;32]
+    let high: f32 = -bits(1900671690)
+    let norm: f32 = 0.0
+    let step: u32 = t.warp*length
+    while step<blocks {
+        let resume: bool = deep && step%length!=0
+        let finish: bool = !deep || (step+1)%length==0 || step+1==blocks
+        let start: u32 = base+step*tile*kd
+        let score: [FloatTile;4] = [Spv.accum32(0.0);4]
+        let tok: u32 = uint_min(count-1,origin+(row/2)%slots)
+        for i in 0..chunks {
+            let q: RightTile = Spv.right(0.0)
+            for j in 0..4u32 {
+                let x: u32 = tok*p.n+p.a+head*width+i*16+col*2+j%2+j/2*8
+                Spv.write_b(mut q,j,v[x]*Warp.rsqrt(fp(width)))
+            }
+            for b in 0..panels {
+                let key: LeftTile = Spv.left(0.0)
+                Spv.read_rows(mut key,v,start+kd*16*b+i*8,kd)
+                score[b] = Spv.add32(key,q,score[b])
+            }
+        }
+        let logits: [f32;8] = [0.0;8]
+        let peak: f32 = -bits(1900671690)
+        for b in 0..panels*2 {
+            let a: f32 = -bits(2139095039)
+            if step*tile+b*8+row<=pos {
+                a = Spv.value32(score[b/2],2*(b%2))
+            }
+            peak = largest(peak,a)
+            logits[b] = a
+        }
+        for j in 0..3u32 {
+            peak = largest(peak,Tile.shuffle(peak,4<<j))
+        }
+        peak += 2.0793
+        let decay: f32 = 0.0
+        if resume {
+            peak = largest(high,peak)
+            decay = std.f32.exp(high-peak)
+        }
+        high = peak
+        let probs: [RightTile;4] = [Spv.right(0.0);4]
+        let sum: FloatTile = Spv.accum32(0.0)
+        for b in 0..panels {
+            let lo: f32 = std.f32.exp(logits[b*2]-peak)
+            let hi: f32 = std.f32.exp(logits[b*2+1]-peak)
+            let pair: u32 = Tile.pair(lo,hi)
+            for a in 0..2u32 {
+                let src: u32 = (col*2+a)*4+row/2
+                let value: u32 = Spv.shuffle(pair,src)
+                Spv.write_b(mut probs[b],a,Warp.half(value))
+                Spv.write_b(mut probs[b],a+2,Warp.half(value>>16))
+            }
+            let ones: LeftTile = Spv.left(1.0)
+            sum = Spv.add32(ones,probs[b],sum)
+        }
+        let limit: f32 = largest(prev,peak)
+        let nu: f32 = std.f32.exp(peak-limit)
+        let old: f32 = std.f32.exp(prev-limit)
+        norm = norm*decay+Spv.value32(sum,0)
+        if finish {
+            prev = limit
+            den = den*old+norm*nu
+        }
+        for i in 0..chunks {
+            let total: HalfTile = Spv.accum16(0.0)
+            let index: u32 = i/(4/slots)*2
+            if resume {
+                for b in 0..2u32 {
+                    let scaled: f32 = Spv.mul16(running[index+b],decay)
+                    Spv.write_accum(mut total,b*2,scaled)
+                    Spv.write_accum(mut total,b*2+1,scaled)
+                }
+            }
+            for j in 0..panels {
+                let values: LeftTile = Spv.left(0.0)
+                Spv.read_cols(mut values,v,start+kd*(16*j)+kd/2+i*8,kd)
+                total = Spv.add16(values,probs[j],total)
+            }
+            if i%(4/slots)==col/slots {
+                for b in 0..2u32 {
+                    let at: u32 = index+b
+                    let value: f32 = Spv.value16(total,b*2)
+                    if finish {
+                        vals[at] = vals[at]*old+value*nu
+                    } else {
+                        running[at] = value
+                    }
+                }
+            }
+        }
+        step += pick(finish,7*length+1,1)
+    }
+    let loc: u32 = target*8+t.warp
+    if t.lane<slots {
+        sh[loc] = prev
+        sh[8*slots+loc] = den
+    }
+    let data: u32 = 16*slots
+    for i in 0..slots*width/32 {
+        let ix: u32 = (i/2*(4/slots)+col/slots)*16+row+i%2*8
+        sh[data+loc*width+ix] = vals[i]
+    }
+    Warp.sync()
+    let j: u32 = t.tid
+    while j<width*slots {
+        let segment: u32 = j/width*8
+        let coord: u32 = j%width
+        let num: f32 = sh[data+segment*width+coord]
+        let denom: f32 = sh[8*slots+segment]
+        let peak: f32 = sh[segment]
+        for a in 1..8u32 {
+            let limit: f32 = largest(peak,sh[segment+a])
+            let old: f32 = std.f32.exp(peak-limit)
+            let nu: f32 = std.f32.exp(sh[segment+a]-limit)
+            num = num*old+sh[data+(segment+a)*width+coord]*nu
+            denom = denom*old+sh[8*slots+segment+a]*nu
+            peak = limit
+        }
+        if origin+j/width>=count {
+            break
+        }
+        let off: u32 = (origin+j/width)*p.n
+        let gain: f32 = 1.0
+        if p.g!=0 {
+            gain = sigmoid(v[off+p.g+(2*head+1)*width+coord])
+        }
+        v[off+p.c+head*width+coord] = gain*(num*(1.0/denom))
+        j += 256
+    }
+}

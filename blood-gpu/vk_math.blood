@@ -1,0 +1,50 @@
+namespace kernels
+
+pub fn vk_index(i: u32) -> u32 {
+    let x: u32 = i%32
+    let pair: u32 = x%16/2
+    return i/32*32+(pair%2*4+pair/2)*4+x%2+x/16*2
+}
+
+pub fn vk_sum(mut sh: [f32], warp: u32, lane: u32, x: f32) -> f32 needs { Warp } {
+    let part: f32 = Warp.sum(x)
+    if lane==0 {
+        sh[warp] = part
+    }
+    Warp.sync()
+    return ((sh[0]+sh[1])+sh[2])+sh[3]
+}
+
+pub fn vk_six(a: u32, b: u32, c: u32, z: u32) -> f32 needs { Spv } {
+    if z<15 {
+        return Spv.extend6(pick(z<5,a,pick(z<10,b,c)),z%5*6)
+    }
+    return fp((a>>30)|((b>>28)&12)|((c>>26)&48))-32.0
+}
+
+// log(1+a) for small positive a using 2*atanh(a/(2+a)).
+pub fn vk_softplus(x: f32) -> f32 needs { Warp } {
+    if x>20.0 {
+        return x
+    }
+    let a: f32 = std.f32.exp(x)
+    if a>1.0 {
+        return std.f32.ln(1.0+a)
+    }
+    if a<0.000000000000000000000000000000000000025 {
+        return a
+    }
+    let b: f32 = a/(2.0+a)
+    let sq: f32 = b*b
+    let e: f32 = 1.0/13.0
+    for j in 0..6u32 {
+        e = Warp.madd(e,sq,1.0/fp(11-2*j))
+    }
+    return (2.0*b)*e
+}
+
+// Spread four Q4 codes from one 16-bit field to four signed-dot bytes.
+pub fn expand_nibbles(x: u32) -> u32 {
+    let bytes: u32 = (x|(x<<8))&16711935
+    return (bytes|(bytes<<4))&252645135
+}

@@ -1,5 +1,11 @@
 # Third-party notices
 
+The Blood GPU kernels and scheduling code adapt quantized products,
+attention reductions and recurrent computations from ggml and llama.cpp.
+The optional reference probe in `blood/tools/reference/` uses the C ABI
+of llama.cpp b13810. The ggml authors' MIT notice below applies.
+https://github.com/ggml-org/llama.cpp/tree/2bbde6cd123cb9e344cb7fe4f58746c7f28a204d
+
 Portions of `backend_cuda_dsv4.cu`, including the DeepSeek-V4 GPU router
 selection algorithm, are adapted from `ds4_cuda.cu` in the ds4 project:
 https://github.com/antirez/ds4

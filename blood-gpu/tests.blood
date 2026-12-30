@@ -34,3 +34,48 @@ test "target lowering preserves literals, shifts and storage" {
     assert statement("let result: [f32;2] = [a,b]",false) == "float result[2] = float[2](a,b);"
     assert statement("let result: [f32;2] = [a,b]",true) == "float result[2] = {a,b};"
 }
+
+test "Vulkan FP32 and FP16 operations preserve the explicit rounding point" {
+    assert statement("let square: f32 = Tile.mul(x[2],x[2])",false) == "precise float square = ROUND_MUL(x[2u],x[2u]);"
+    assert expression("Spv.read_rows(mut key,v,at,kd)",false) == "READ_ROWS(key,v,at,kd)"
+    assert expression("Spv.add32(key,q,sum)",false) == "coopMatMulAdd(key,q,sum)"
+    assert expression("Tile.mul(x,x)",true) == "__fmul_rn(x,x)"
+}
+
+test "Q5 prepared coordinates are a permutation of each 32-value group" {
+    let seen=Vec.filled<bool>(256,false)
+    for i in 0..256 {
+        let j=vk_index(i.to_u32()).to_u64()
+        assert j/32==i/32 && !seen[j]
+        seen[j]=true
+        let quad=j%32/4
+        assert (quad%4*2+quad/4)*2+j%2+j%4/2*16==i%32
+    }
+}
+
+test "CUDA attention reserves space for up to four softmax partials" {
+    for k in [23u64,24,40,41,43,44] {
+        assert shared_count(k)>=128+8+4*256
+    }
+}
+
+test "Vulkan local geometry covers the shared reduction arrays" {
+    for k in [22u64,23,24,25,66,67,68,69,70] {
+        let width: u64=if k%2==0 {128} else {256}
+        let slots: u64=if k<24 || k==66 || k==67 {1} else {4}
+        assert vk_local_size(k)==256
+        assert vk_shared(k)==slots*8*(width+2)
+    }
+    assert vk_local_size(54)==512 && vk_shared(54)==64
+    assert vk_local_size(61)==64 && vk_shared(61)>=16
+}
+
+test "the fast Q4 unpacker preserves all 65536 possible fields" {
+    for n in 0..65536 {
+        let x=n.to_u32()
+        let q=expand_nibbles(x)
+        for i in 0..4u32 {
+            assert ((q>>(8*i))&255)==((x>>(4*i))&15)
+        }
+    }
+}

@@ -29,3 +29,90 @@ pub service Warp {
     fn madd(a: f32, b: f32, c: f32) -> f32
     fn rsqrt(x: f32) -> f32
 }
+
+@derive(Copy)
+pub struct Words { x: u32, y: u32 }
+@derive(Copy)
+pub struct Dots { x: i32, y: i32 }
+
+// These are single machine operations or conversions. Tensor addressing,
+// scheduling and arithmetic stay in the Blood functions that use them.
+pub service Tile {
+    fn sync_lanes()
+    fn round_even(x: f32) -> f32
+    fn round_half(x: f32) -> f32
+    fn round_byte(x: f32) -> u32
+    fn pair(a: f32, b: f32) -> u32
+    fn mul(a: f32, b: f32) -> f32
+    fn log1p(x: f32) -> f32
+    fn shuffle(x: f32, mask: u32) -> f32
+    fn lane(x: f32, id: u32) -> f32
+    fn words(data: [u32], index: u32) -> Words
+    fn floats(data: [u32], index: u32) -> Quad
+    fn store_quad(mut data: [f32], index: u32, x: Quad)
+    fn store_half(mut data: [f32], index: u32, x: f32)
+    fn dot(a: u32, b: u32, acc: i32) -> i32
+    fn int_mma(a: u32, b: u32, x: i32, y: i32) -> Dots
+    fn float_mma(a: u32, b: u32, c: u32, x: f32, y: f32, z: f32, w: f32) -> Quad
+    fn half_mma(a: u32, b: u32, c: u32, x: u32, y: u32) -> Words
+}
+
+// Vulkan matrix fragments are distributed over a 32-lane subgroup.
+// Only SPIR-V operations can construct or inspect them. Keeping distinct
+// operand and accumulator types also checks the precision at every MMA.
+@derive(Copy)
+pub struct LeftTile { tag: u32 }
+@derive(Copy)
+pub struct RightTile { tag: u32 }
+@derive(Copy)
+pub struct HalfTile { tag: u32 }
+@derive(Copy)
+pub struct FloatTile { tag: u32 }
+
+// Subgroup BF16 operands and their 16x16 FP32 accumulator.
+@derive(Copy)
+pub struct BfLeft { tag: u32 }
+@derive(Copy)
+pub struct BfRight { tag: u32 }
+@derive(Copy)
+pub struct Square { tag: u32 }
+
+pub service Spv {
+    fn bf(x: f32) -> f32
+    fn bf_a(x: f32) -> BfLeft
+    fn bf_b(x: f32) -> BfRight
+    fn square(x: f32) -> Square
+    fn load_a(mut a: BfLeft, data: [f32], at: u32, stride: u32)
+    fn load_b(mut b: BfRight, data: [f32], at: u32, stride: u32)
+    fn load_bt(mut b: BfRight, data: [f32], at: u32, stride: u32)
+    fn load_square(mut a: Square, data: [f32], at: u32, stride: u32)
+    fn save_local(mut sh: [f32], a: Square, at: u32, stride: u32)
+    fn save_global(mut v: [f32], a: Square, at: u32, stride: u32)
+    fn scale(a: Square, factor: f32) -> Square
+    fn product(a: BfLeft, b: BfRight, c: Square) -> Square
+    fn left(x: f32) -> LeftTile
+    fn right(x: f32) -> RightTile
+    fn accum16(x: f32) -> HalfTile
+    fn accum32(x: f32) -> FloatTile
+    fn read_rows(mut a: LeftTile, data: [f32], index: u32, pitch: u32)
+    fn read_cols(mut a: LeftTile, data: [f32], index: u32, pitch: u32)
+    fn write_b(mut b: RightTile, i: u32, x: f32)
+    fn write_accum(mut a: HalfTile, i: u32, x: f32)
+    fn add16(a: LeftTile, b: RightTile, c: HalfTile) -> HalfTile
+    fn add32(a: LeftTile, b: RightTile, c: FloatTile) -> FloatTile
+    fn accumulate(a: FloatTile, b: HalfTile) -> FloatTile
+    fn value16(a: HalfTile, i: u32) -> f32
+    fn value32(a: FloatTile, i: u32) -> f32
+    fn mul16(a: f32, b: f32) -> f32
+    fn extend6(a: u32, i: u32) -> f32
+    fn byte_int(x: f32) -> u32
+    fn round(x: f32) -> f32
+    fn shuffle(a: u32, i: u32) -> u32
+    fn sum8(x: f32) -> f32
+    fn exp2(x: f32) -> f32
+    fn dot_i8(a: u32, b: u32) -> i32
+    fn dot(x: Quad, y: Quad) -> f32
+    fn vec(a: f32, b: f32, c: f32, d: f32) -> Quad
+    fn component(x: Quad, i: u32) -> f32
+    fn pairs(data: [f32], index: u32) -> Quad
+}

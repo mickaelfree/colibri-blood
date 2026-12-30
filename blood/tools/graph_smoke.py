@@ -4,7 +4,7 @@ import json
 import subprocess
 from pathlib import Path
 
-REFS = Path(__file__).parent / "refs"
+from kernel_contexts import REFS, graph_reference
 
 
 def invoke(binary, model, ids, n, device, *options, fail=False):
@@ -29,9 +29,10 @@ def test(binary, model, ref, devices):
     ids = data["prompt_ids"]
     target = data["full_ids"][len(ids):]
     for device in devices:
+        expected = graph_reference(REFS / (ref + ".json"), device)["full_ids"][len(ids):]
         graph = ("--graph", "on")
-        assert invoke(binary, model, ids, len(target), device, *graph) == target
-        assert invoke(binary, model, ids, 1, device, "--graph", "off") == target[:1]
+        assert invoke(binary, model, ids, len(expected), device, *graph) == expected
+        assert invoke(binary, model, ids, len(target), device, "--graph", "off") == target
         invoke(binary, model, ids, 1, device, *graph, "--gpu-mib", "1", fail=True)
         assert invoke(binary, model, ids, 1, device, "--gpu-mib", "1") == target[:1]
         if ref.startswith("qwen"):

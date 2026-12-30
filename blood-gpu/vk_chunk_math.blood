@@ -1,0 +1,45 @@
+namespace kernels
+
+// Store consecutive entries as a rounded BF16 pair and a residual
+// pair. All offsets are in 32-bit words. Accumulators stay in FP32.
+pub fn bf_split(mut sh: [f32], at: u32, gap: u32, x: f32, y: f32) needs { Spv } {
+    let a: f32 = Spv.bf(x)
+    let b: f32 = Spv.bf(y)
+    sh[at] = bits((word(a)>>16)|(word(b)&4294901760))
+    sh[at+gap] = bits((word(Spv.bf(x-a))>>16)|(word(Spv.bf(y-b))&4294901760))
+}
+
+// A product of two 16x128 panels. Within each 32-wide section add
+// the leading product, then both cross terms in a fixed order.
+pub fn bf_dot(mut sh: [f32], a: u32, b: u32) -> Square needs { Spv } {
+    let sum: Square = Spv.square(0.0)
+    for k in 0..4u32 {
+        for j in 0..3u32 {
+            for i in 0..2u32 {
+                let col: u32 = k*16+i*8
+                let x: BfLeft = Spv.bf_a(0.0)
+                let y: BfRight = Spv.bf_b(0.0)
+                Spv.load_a(mut x,sh,a+col+pick(j==1,1024,0),64)
+                Spv.load_bt(mut y,sh,b+col+pick(j==2,1024,0),64)
+                sum = Spv.product(x,y,sum)
+            }
+        }
+    }
+    return sum
+}
+
+pub fn bf_update(mut sh: [f32], a: u32, b: u32, keys: bool, initial: Square) -> Square needs { Spv } {
+    let sum: Square = initial
+    for j in 0..3u32 {
+        let x: BfLeft = Spv.bf_a(0.0)
+        let y: BfRight = Spv.bf_b(0.0)
+        Spv.load_a(mut x,sh,a+pick(j==1,128,0),8)
+        if keys {
+            Spv.load_b(mut y,sh,b+pick(j==2,1024,0),64)
+        } else {
+            Spv.load_bt(mut y,sh,b+pick(j==2,128,0),8)
+        }
+        sum = Spv.product(x,y,sum)
+    }
+    return sum
+}

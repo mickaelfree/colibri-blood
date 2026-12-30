@@ -187,3 +187,26 @@ pub fn attend(p: Op, t: Thread, mut v: [f32], mut sh: [f32]) needs { Warp } {
         j += 128
     }
 }
+
+// For wide Q4_K reductions the Vulkan vector path uses Q8_1 inputs.
+// Its minimum term consumes a half-precision group sum. Distribute the
+// rounding residual across the group so both moments reach the projection.
+pub fn vk_swiglu(p: Op, t: Thread, mut v: [f32]) needs { Warp, Tile } {
+    let slot: u32 = t.group&p.m
+    let j: u32 = slot*p.n+(t.group>>(p.m&2))*128+t.tid
+    let z: f32 = v[p.a+j]
+    let x: f32 = z*sigmoid(z)*v[p.b+j]
+    if p.c == 12 && p.d > 4096 && uint_of(v[0])+slot >= uint_of(v[5]) {
+        let peak: f32 = Warp.maximum(std.f32.abs(x))
+        let scale: f32 = peak/127.0
+        let q: f32 = 0.0
+        if peak > 0.0 {
+            q = Tile.round_even(x*(1.0/scale))
+        }
+        let total: f32 = Warp.sum(q)
+        let d: f32 = Tile.round_half(scale)
+        let s: f32 = Tile.round_half(scale*total)
+        x = q*d+(s-total*d)/32.0
+    }
+    v[p.a+j] = x
+}

@@ -1,0 +1,117 @@
+namespace kernels
+
+// Retain the three prior samples in registers across the entire tile.
+// The eight-slot history permits rejection of up to three draft rows.
+pub fn vk_conv(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp, Spv } {
+    let pos: u32 = uint_of(v[0])
+    let i: u32 = t.group*128+t.tid
+    let n: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    let prev: [f32;3] = [0.0;3]
+    for j in 0..3u32 {
+        if pos>=3-j {
+            prev[j] = v[p.c+(pos+5+j)%8*p.d+i]
+        }
+    }
+    let base: u32 = p.b+4*i
+    let wt: Quad = Spv.vec(bits(w[base]),bits(w[base+1]),bits(w[base+2]),bits(w[base+3]))
+    let r: u32 = 0
+    while r<n {
+        let at: u32 = p.a+i+r*p.n
+        let now: u32 = pos+r
+        let x: f32 = v[at]
+        let samples: Quad = Spv.vec(prev[0],prev[1],prev[2],x)
+        prev[0] = prev[1]
+        prev[1] = prev[2]
+        prev[2] = x
+        v[p.c+now%8*p.d+i] = x
+        let y: f32 = Spv.dot(samples,wt)
+        y *= sigmoid(y)
+        if t.group<2*p.e {
+            let norm2: f32 = vk_sum(mut sh,t.warp,t.lane,y*y)
+            y = (y*Warp.rsqrt(norm2/128.0+0.000001/128.0))*0.08838834765
+            Warp.sync()
+        }
+        v[at] = y
+        r += 1
+    }
+}
+
+// One octet per 128-element state row. Keep the whole row in registers
+// and issue a vector checkpoint store after each speculative transition.
+pub fn vk_delta(p: Op, t: Thread, w: [u32], mut v: [f32]) needs { Spv, Warp, Tile } {
+    let lane: u32 = t.lane%8
+    let row: u32 = (t.group*128+t.tid)/8
+    let h: u32 = row/128
+    let pos: u32 = uint_of(v[0])
+    let n: u32 = pick(p.m==31,uint_of(v[7]),p.m+1)
+    let span: u32 = p.i*128
+    let start: u32 = p.f+row*128+lane*4
+    let old: [f32;16] = [0.0;16]
+    if pos>0 {
+        for j in 0..4u32 {
+            let saved: Quad = Warp.quad(v,start+((pos-1)%4)*span+j*32)
+            for i in 0..4u32 {
+                old[j*4+i] = Spv.component(saved,i)
+            }
+        }
+    }
+    let r: u32 = 0
+    while r<n {
+        let off: u32 = r*p.n
+        let q: u32 = off+p.a+(h%p.h)*128+lane*4
+        let key: u32 = q+p.h*128
+        let u: f32 = v[off+p.b+h]+bits(w[p.d+h])
+        let forget: f32 = std.f32.exp(bits(w[p.e+h])*vk_softplus(u))
+        let rate: f32 = sigmoid(v[off+p.c+h])
+        let val: f32 = v[off+p.a+2*p.h*128+row]
+        let keys: [f32;16] = [0.0;16]
+        let sk: f32 = 0.0
+        let sq: f32 = 0.0
+        let kq: f32 = 0.0
+        for j in 0..4u32 {
+            let k: Quad = Warp.quad(v,key+j*32)
+            let y: Quad = Warp.quad(v,q+j*32)
+            for i in 0..4u32 {
+                let ix: u32 = j*4+i
+                keys[ix] = Spv.component(k,i)
+                let query: f32 = Spv.component(y,i)
+                old[ix] *= forget
+                sk += old[ix]*keys[ix]
+                sq += old[ix]*query
+                kq += keys[ix]*query
+            }
+        }
+        let change: f32 = (val-Spv.sum8(sk))*rate
+        let outval: f32 = Warp.madd(change,Spv.sum8(kq),Spv.sum8(sq))
+        if lane==0 {
+            v[off+p.g+row] = outval*0.08838834765
+        }
+        for j in 0..4u32 {
+            let ix: u32 = j*4
+            for i in 0..4u32 {
+                old[ix+i] = Warp.madd(keys[ix+i],change,old[ix+i])
+            }
+            let dst: u32 = start+((pos+r)%4)*span+32*j
+            let saved: Quad = Spv.vec(old[ix],old[ix+1],old[ix+2],old[ix+3])
+            Tile.store_quad(mut v,dst,saved)
+        }
+        r += 1
+    }
+}
+
+pub fn vk_gate(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Warp } {
+    let slot: u32 = t.group&p.m
+    if p.m==31 && slot>=uint_of(v[7]) {
+        return
+    }
+    let off: u32 = slot*p.n
+    let i: u32 = group_id(t.group,p.m)*128+t.tid
+    let x: f32 = v[off+p.a+i]
+    let z: f32 = v[off+p.c+i]
+    let norm2: f32 = vk_sum(mut sh,t.warp,t.lane,x*x)
+    let result: f32 = x*Warp.rsqrt(norm2/128.0+bits(p.d))*bits(w[p.b+t.tid])*(z*sigmoid(z))
+    v[off+p.a+i] = result
+    if p.i!=0 {
+        v[off+p.i+vk_index(i)] = result
+    }
+}

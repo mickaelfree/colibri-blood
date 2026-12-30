@@ -19,6 +19,7 @@ extern service Gpu {
     // CUDA Driver API. Pointers and size_t are 64 bits on Linux x86-64.
     @indirect fn init(fp: u64, flags: u32) -> i32
     @indirect fn device(fp: u64, mut dev: i32, index: i32) -> i32
+    @indirect fn attribute(fp: u64, mut value: i32, key: i32, dev: i32) -> i32
     @indirect fn retain(fp: u64, mut ctx: u64, dev: i32) -> i32
     @indirect fn release(fp: u64, dev: i32) -> i32
     @indirect fn single(fp: u64, handle: u64) -> i32
@@ -37,6 +38,7 @@ extern service Gpu {
     @indirect fn capture(fp: u64, stream: u64, mode: u32) -> i32
     @indirect fn finish(fp: u64, stream: u64, mut graph: u64) -> i32
     @indirect fn instantiate(fp: u64, mut exec: u64, graph: u64, flags: u64) -> i32
+    @indirect fn cu_zero(fp: u64, dst: u64, value: u32, count: u64, stream: u64) -> i32
     @indirect fn launch(fp: u64, graph: u64, stream: u64) -> i32
 
     // Vulkan entry points. All structure arguments are borrowed for a call.
@@ -49,6 +51,10 @@ extern service Gpu {
     @indirect fn make_shader_module(fp: u64, parent: u64, info: VkShaderModuleCreateInfo, allocator: u64, mut out: u64) -> i32
     @indirect fn make_fence(fp: u64, parent: u64, info: VkFenceCreateInfo, allocator: u64, mut out: u64) -> i32
     @indirect fn make_buffer(fp: u64, parent: u64, info: VkBufferCreateInfo, allocator: u64, mut out: u64) -> i32
+    @indirect fn vk_address(fp: u64, instance: u64, name: std.ffi.CStr) -> u64
+    @indirect fn vk_extensions(fp: u64, physical: u64, layer: u64, mut count: u32, @ptr mut out: [u8]) -> i32
+    @indirect fn vk_matrices(fp: u64, physical: u64, mut count: u32, @ptr mut out: [u32]) -> i32
+    @indirect fn vk_fill(fp: u64, cmd: u64, buffer: u64, offset: u64, size: u64, value: u32)
     @indirect fn vk_version(fp: u64, mut version: u32) -> i32
     @indirect fn vk_devices(fp: u64, instance: u64, mut count: u32, @ptr mut physical: [u64]) -> i32
     @indirect fn vk_props(fp: u64, physical: u64, @ptr mut data: [u32])
@@ -88,6 +94,8 @@ priv const TILE: u64 = 134217728
 priv struct Buffer { handle: u64 = 0, memory: u64 = 0, host: u64 = 0, size: u64 = 0 }
 priv struct GpuSlot { tiles: Vec<Buffer> = [], id: u64, rows: u64, cols: u64, inner: u64, dtype: u64 }
 priv struct Device {
+    heads: u64 = 0, kv_heads: u64 = 0, width: u64 = 0,
+    tensor: bool = false, prompt_end: u64 = 0, prompt_start: u64 = 0, tail: u64 = 0,
     lib: u64, cuda: bool, scratchpad: u64, cu: Cuda = Cuda {}, vk: Vulkan = Vulkan {},
     weights: Buffer = Buffer {}, scratch: Buffer = Buffer {}, slots: Map<u64,GpuSlot> = Map.new(),
     dim: u64 = 0, words: u64 = 0, pitch: u64 = 0, logits: u64 = 0, vocab: u64 = 0, ready: bool = false
@@ -144,6 +152,7 @@ priv fn clear_graph(mut d: Device) needs { Gpu } {
     release_buffer(d,d.scratch)
     d.weights = Buffer {}
     d.scratch = Buffer {}
+    d.tensor = false
     d.ready = false
 }
 

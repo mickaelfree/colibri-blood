@@ -3,7 +3,7 @@ namespace colibri
 // A standalone GGUF frontend. It shares the Blood tensor engine with
 // Colibri and never invokes an external executable or loads libllama.
 priv const LLAMA_HELP: str = """
-llama-blood 0.5  /  local GGUF text generation
+llama-blood 0.6  /  local GGUF text generation
   llama-blood -m model.gguf -p "Once upon a time" -n 64
   llama-blood -m model.gguf -cnv [-p "Question"]
   llama-blood -m model.gguf --server --port 8080

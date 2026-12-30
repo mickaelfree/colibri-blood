@@ -1,0 +1,42 @@
+namespace kernels
+
+pub fn as_float(x: i32) -> f32 {
+    return x.to_f32()
+}
+
+pub fn as_int(x: u32) -> i32 {
+    return x.to_i32()
+}
+
+pub fn byte_scale(x: u32) -> i32 {
+    return as_int((x&255)^128)-as_int(128)
+}
+
+pub fn choose_real(cond: bool, a: f32, b: f32) -> f32 {
+    if cond {
+        return a
+    }
+    return b
+}
+
+pub fn uint_min(a: u32, b: u32) -> u32 {
+    if a < b {
+        return a
+    }
+    return b
+}
+
+pub fn uint_max(a: u32, b: u32) -> u32 {
+    if a > b {
+        return a
+    }
+    return b
+}
+
+pub fn silu(x: f32) -> f32 {
+    return x/(1.0+std.f32.exp(-x))
+}
+
+pub fn group_id(gid: u32, lanes: u32) -> u32 {
+    return gid>>pick(lanes==31,5,lanes&2)
+}

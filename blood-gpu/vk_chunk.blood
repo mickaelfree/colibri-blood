@@ -1,0 +1,139 @@
+namespace kernels
+
+// Long hybrid prompts use a triangular solve over 16 tokens. Eight
+// subgroups own one 16x128 slice of the state. Only the last state is
+// needed here, since the four checkpoint rows run in a separate pass.
+// Scratch layout (words): state 0, K 2048, Q 4096, prefixes 6144,
+// four 16x16 products 6208, inverse 7232. Reuse state for solved rows.
+pub fn vk_chunk(p: Op, t: Thread, w: [u32], mut v: [f32], mut sh: [f32]) needs { Spv, Warp, Tile } {
+    let h: u32 = t.group/8
+    let pos: u32 = uint_of(v[0])
+    let n: u32 = uint_of(v[7])
+    let span: u32 = p.i*128
+    let start: u32 = p.f+t.group*2048+t.warp*16
+    let state: Square = Spv.square(0.0)
+    if pos>0 {
+        Spv.load_square(mut state,v,start+((pos-1)%4)*span,128)
+    }
+    let row: u32 = t.tid/16
+    let col: u32 = t.tid%16
+    let offset: u32 = 0
+    while offset<n {
+        let count: u32 = uint_min(n-offset,16)
+        Warp.sync()
+        Spv.save_local(mut sh,state,2048+t.warp*16,128)
+        Warp.sync()
+        for i in 0..4u32 {
+            let at: u32 = i*256+t.tid
+            bf_split(mut sh,at,1024,sh[2048+at*2],sh[2049+at*2])
+        }
+        if t.warp==0 {
+            let sum: f32 = 0.0
+            let rate: f32 = 0.0
+            if t.lane<count {
+                let token: u32 = (offset+t.lane)*p.n+h
+                sum = bits(w[p.e+h])*vk_softplus(v[p.b+token]+bits(w[p.d+h]))
+                rate = sigmoid(v[p.c+token])
+            }
+            for i in 0..4u32 {
+                let delta: u32 = 1<<i
+                let prev: f32 = bits(Spv.shuffle(word(sum),(t.lane+32-delta)%32))
+                if t.lane>=delta {
+                    sum += prev
+                }
+            }
+            let last: f32 = bits(Spv.shuffle(word(sum),count-1))
+            if t.lane<16 {
+                sh[6144+t.lane] = sum
+                sh[6160+t.lane] = std.f32.exp(sum)
+                sh[6176+t.lane] = rate
+                sh[6192+t.lane] = std.f32.exp(last-sum)
+            }
+        }
+        Warp.sync()
+        for i in 0..4u32 {
+            let at: u32 = i*256+t.tid
+            let r: u32 = at/64
+            let q: u32 = (offset+r)*p.n+p.a+(h%p.h)*128+2*(at%64)
+            let k: u32 = q+p.h*128
+            let x: f32 = 0.0
+            let y: f32 = 0.0
+            let a: f32 = 0.0
+            let b: f32 = 0.0
+            if r<count {
+                x = v[k]
+                y = v[k+1]
+                a = v[q]*0.08838834765
+                b = v[q+1]*0.08838834765
+            }
+            bf_split(mut sh,2048+at,1024,x,y)
+            bf_split(mut sh,4096+at,1024,a,b)
+        }
+        Warp.sync()
+        if t.warp<4 {
+            let left: u32 = pick(t.warp<2,(t.warp+1)*2048,0)
+            let right: u32 = 2048+(t.warp/3)*2048
+            let panel: Square = bf_dot(mut sh,left,right)
+            Spv.save_local(mut sh,panel,6208+t.warp*256,16)
+        }
+        Warp.sync()
+        let weight: f32 = std.f32.exp(sh[6144+row]-sh[6144+col])
+        let lower: f32 = choose_real(col<row,sh[6208+t.tid]*weight*sh[6176+row],0.0)
+        sh[6208+t.tid] = lower
+        let score: f32 = choose_real(col<=row,sh[6464+t.tid]*weight,0.0)
+        let value: f32 = 0.0
+        if col<count {
+            value = v[(offset+col)*p.n+p.a+2*p.h*128+t.group*16+row]
+        }
+        let delta: f32 = (value-sh[6160+col]*sh[6720+t.tid])*sh[6176+col]
+        sh[6976+t.tid] *= sh[6160+col]
+        let right: f32 = Tile.shuffle(score,1)
+        let partner: f32 = Tile.shuffle(delta,1)
+        if col%2==0 {
+            bf_split(mut sh,256+t.tid/2,128,score,right)
+            bf_split(mut sh,t.tid/2,128,delta,partner)
+        }
+        Warp.sync()
+        let inv: f32 = -lower
+        let pivot: u32 = 14
+        while pivot>0 {
+            let x: f32 = bits(Spv.shuffle(word(inv),t.lane/16*16+pivot))
+            inv -= x*sh[6208+pivot*16+col]
+            pivot -= 1
+        }
+        if col==row {
+            inv = 1.0
+        }
+        let other: f32 = Tile.shuffle(inv,1)
+        if col%2==0 {
+            bf_split(mut sh,7232+t.tid/2,128,inv,other)
+        }
+        Warp.sync()
+        if t.warp==0 {
+            let solved: Square = bf_update(mut sh,0,7232,false,Spv.square(0.0))
+            Spv.save_local(mut sh,solved,6464,16)
+        }
+        Warp.sync()
+        if col%2==0 {
+            let x: f32 = sh[6464+t.tid]
+            let y: f32 = sh[6465+t.tid]
+            bf_split(mut sh,512+t.tid/2,128,x,y)
+            bf_split(mut sh,t.tid/2,128,x*sh[6192+col],y*sh[6193+col])
+        }
+        Warp.sync()
+        if t.warp==0 {
+            let base: Square = Spv.square(0.0)
+            Spv.load_square(mut base,sh,6976,16)
+            let result: Square = bf_update(mut sh,512,256,false,base)
+            Spv.save_local(mut sh,result,6720,16)
+        }
+        state = Spv.scale(state,sh[6160+count-1])
+        state = bf_update(mut sh,0,2048+t.warp*8,true,state)
+        Warp.sync()
+        if col<count {
+            v[(offset+col)*p.n+p.g+t.group*16+row] = sh[6720+t.tid]
+        }
+        offset += 16
+    }
+    Spv.save_global(mut v,state,start+((pos+n-1)%4)*span,128)
+}

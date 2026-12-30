@@ -16,6 +16,21 @@ priv fn begin_graph(mut d: Device, weights: u64, scratch: u64, dim: u64) needs {
     d.weights = storage(d, weights*4+STAGING)?
     d.scratch = storage(d, scratch*4)?
     if !d.cuda { vk_bind(d,d.weights,d.scratch)? }
+    // A cooperative load covers complete KV tiles, including trailing
+    // positions whose scores are masked. Initialize their values once.
+    if d.tensor {
+        if d.cuda {
+            let zero=load_entry(d.lib,c"cuMemsetD32Async")?
+            check_driver(Gpu.cu_zero(zero,d.scratch.handle,0,scratch,d.cu.stream),"cuMemsetD32Async")?
+            cu_sync(d)?
+        } else {
+            let fill=load_entry(d.lib,c"vkCmdFillBuffer")?
+            let cmd=vk_begin(d,0)?
+            Gpu.vk_fill(fill,cmd,d.scratch.handle,0,d.scratch.size,0)
+            vk_sync(d,cmd,VK_TRANSFER,VK_COPY_WRITE,VK_TRANSFER|VK_COMPUTE,VK_COPY_WRITE|VK_SHADER_READ|VK_SHADER_WRITE)
+            vk_finish(d,cmd)?
+        }
+    }
 }
 
 priv fn put_weight(d: Device, offset: u64, dtype: u64, raw: [u8]) needs { Gpu } fails { Problem } {
@@ -35,7 +50,7 @@ priv fn put_weight(d: Device, offset: u64, dtype: u64, raw: [u8]) needs { Gpu } 
     while at < raw.len()/bytes {
         let n = std.num.min(limit,raw.len()/bytes-at)
         let part = raw[at*bytes..(at+n)*bytes]
-        let op: [u32;16] = [0,((n+3)/4).to_u32(),d.words.to_u32(),(offset+at*words).to_u32(),
+        let op: [u32;16] = [if !d.tensor { 0 } else if d.cuda { 18 } else { 53 },((n+3)/4).to_u32(),d.words.to_u32(),(offset+at*words).to_u32(),
                             dtype.to_u32(),n.to_u32(),0,0,0,0,0,0,0,0,0,0]
         if d.cuda { cu_pack(d,part,op)? }
         else { vk_pack(d,part,op)? }
@@ -43,7 +58,7 @@ priv fn put_weight(d: Device, offset: u64, dtype: u64, raw: [u8]) needs { Gpu } 
     }
 }
 
-priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu } fails { Problem } {
+priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu, std.sys.Fs } fails { Problem } {
     let count = commands.len()/16
     if commands.len()%16 != 0 || count < 3 || count > 32768 || body == 0 || body >= count ||
        commands[(count-2)*16] != 9 || commands[(count-1)*16] != 10 {
@@ -52,7 +67,7 @@ priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu } fa
     d.pitch = commands[15].to_u64()
     d.logits = commands[(count-2)*16+2].to_u64()
     d.vocab = commands[(count-2)*16+4].to_u64()
-    if d.pitch < d.dim || 8+d.pitch*4 > d.scratch.size/4 || d.vocab > 1048576 ||
+    if d.pitch < d.dim || 8+d.pitch*(if d.tensor {32} else {4}) > d.scratch.size/4 || d.vocab > 1048576 ||
        d.logits+d.vocab > d.pitch+8 { fail Problem { message: "invalid graph layout" } }
     for i in 0..count {
         let kind = commands[i*16]
@@ -61,10 +76,12 @@ priv fn record_graph(mut d: Device, commands: [u32], body: u64) needs { Gpu } fa
             fail Problem { message: "invalid GPU command $i" }
         }
     }
-    for mode in 0..4 {
-        let end = if mode%2 == 1 { count } else { body }
+    let modes: u64 = if !d.tensor { 4 } else if d.cuda { 10 } else { VK_MODES }
+    for mode in 0..modes {
+        let base = if d.cuda { mode } else { vk_base_mode(mode) }
+        let end = if base%2 == 1 || base>=6 { count } else { body }
         if d.cuda { cu_record(mut d,commands[..end*16],mode)? }
-        else { vk_record(d,commands[..end*16],mode)? }
+        else { vk_record(mut d,commands[..end*16],mode)? }
     }
     d.ready = true
 }
@@ -87,12 +104,34 @@ priv fn gpu_step(device: u64, x: [f32], pos: u64, predict: bool, mut out: [u32])
     let d = std.hot.box_take<Device>(device)
     defer std.hot.box_put(device, move d)
     let n=out.len()
-    if !d.ready || (n != 1 && n != 4) || x.len() != d.dim*n || pos+n > 4096 {
+    let piece=prompt_range(d.prompt_start,d.prompt_end,d.tail,pos)
+    let span=piece.end-piece.start
+    let many=d.tensor && span>vector_limit(d.cuda,d.vk.stream_k)
+    let rows=if many && d.dim>0 { x.len()/d.dim } else { n }
+    if !d.ready || (n!=1 && n!=4) || x.len()!=d.dim*rows || rows==0 || rows>32 ||
+       pos+rows>4096 || (many && (n!=1 || pos+rows>piece.end)) {
         fail Problem { message: "invalid graph input" }
     }
     let mode: u64 = (if predict { 1 } else { 0 }) + (if n==4 { 2 } else { 0 })
+    if many { mode+=4 }
+    else if d.tensor && span>=2 {
+        mode = if n==4 { 7 } else { 6 }
+        if d.cuda && span>4 { mode+=2 }
+    }
+    let offset=pos-piece.start
+    let length: u64=1
+    if d.tensor && !d.cuda {
+        let end=if span>0 { pos-offset+span } else { pos+1 }
+        let wide=span>=32 && d.width==128
+        length=vk_split_size(span,end,d.width,d.heads,d.kv_heads,d.vk.sms.to_u64())
+        if wide || (d.vk.chunked && d.width==256 && span>=64) { mode+=12 }
+        else if length>1 && end>32 { mode+=8 }
+    }
     let host = if d.cuda { d.cu.host } else { d.vk.staging.host }
-    let _ = Gpu.floats(host, [pos.to_f32(),0.0,0.0,0.0,0.0,0.0,0.0,0.0],32)
+    let stop = if d.tensor && span<=1 { 0 } else { d.prompt_end }
+    // The logical prompt width selects the reduction tree even when
+    // --batch 1 streams a single live row through the same tile.
+    let _ = Gpu.floats(host, [pos.to_f32(),0.0,offset.to_f32(),length.to_f32(),0.0,stop.to_f32(),span.to_f32(),rows.to_f32()],32)
     let _ = Gpu.floats(host+32,x,x.len()*4)
     if d.cuda { cu_step(d,mode)? } else { vk_step(d,mode)? }
     if predict {
