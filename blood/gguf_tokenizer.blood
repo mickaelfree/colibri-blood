@@ -1,11 +1,11 @@
 namespace colibri
 
 @derive(Copy, std.Eq)
-priv enum GgSplit { Gpt2, Qwen, Llama3, Tekken, SentencePiece }
+priv enum GgSplit { Gpt2, Qwen, Qwen35, Llama3, Tekken, SentencePiece }
 
 priv struct GgEncoding {
     zephyr: bool = false,
-    split: GgSplit, prefix: bool, upper: Vec<u32>, both: Vec<u32>,
+    split: GgSplit, prefix: bool, upper: Vec<u32>, both: Vec<u32>, marks: Vec<u32> = [],
     ids: Map<str, u64>, scores: Vec<f32>, extras: Vec<Vec<u64>>
 }
 
@@ -15,11 +15,13 @@ priv fn gg_split(g: GgFile) -> GgSplit fails { Problem } {
     if model == "llama" { return .SentencePiece }
     if model != "gpt2" { fail Problem { message: "unsupported GGUF tokenizer $model" } }
     match pre {
-        "qwen2" | "qwen3" | "qwen35" => .Qwen,
+        "qwen2" | "qwen3" => .Qwen,
+        "qwen35" => .Qwen35,
         "llama-bpe" | "llama3" => .Llama3,
         "tekken" => .Tekken,
         "gpt-2" | "gpt2" | "gpt-neox" | "olmo" | "olmoe" => .Gpt2,
-        "default" => if g.arch.starts_with("qwen") { .Qwen } else { .Gpt2 },
+        "default" => if g.arch.starts_with("qwen35") { .Qwen35 }
+                     else if g.arch.starts_with("qwen") { .Qwen } else { .Gpt2 },
         _ => fail Problem { message: "unsupported GGUF pre-tokenizer $pre" }
     }
 }
@@ -116,12 +118,15 @@ priv fn gg_tokenizer(g: GgFile, vocab: u64) -> Tokenizer fails { Problem, std.js
         spec.upper = std.json.decode(TEKKEN_UPPER)?
         spec.both = std.json.decode(TEKKEN_BOTH)?
     }
+    if split == .Qwen35 { spec.marks = std.json.decode(QWEN_MARKS)? }
     let pairs = Map.new<u64, Merge>()
     if sp {
         spec.ids = move ids
         spec.scores = g.scores.clone()
     } else { pairs = gg_merges(g, ids, vocab)? }
-    Tokenizer { unicode: unicode_tables(split == .Qwen || g.arch == "olmoe")?,
+    // The Qwen GGUF byte-level BPE consumes the input as written. NFC
+    // would silently replace decomposed accents and Hangul before the split.
+    Tokenizer { unicode: unicode_tables(g.arch == "olmoe")?,
         bytes: move bytes, pieces: move pieces, added: move added,
         pairs: move pairs, gg: .Some(move spec) }
 }

@@ -9,6 +9,8 @@ priv fn gg_nl(cp: u32) -> bool { cp == 10 || cp == 13 }
 
 priv fn gg_contraction(chars: [GgChar], i: u64) -> u64 {
     if chars[i].cp != 39 || i + 1 == chars.len() { return i }
+    // Long s (U+017F) also folds to s for the contraction alternative.
+    if chars[i + 1].cp == 0x017f { return i + 2 }
     let a = chars[i + 1].cp | 32
     if a == 115 || a == 116 || a == 109 || a == 100 { return i + 2 }
     if i + 2 < chars.len() {
@@ -76,11 +78,21 @@ priv fn gg_piece_end(chars: [GgChar], i: u64, kind: GgSplit) -> u64 {
     std.num.max(i + 1, j)
 }
 
+priv fn gg_modern_kind(u: Unicode, spec: GgEncoding, cp: u32) -> u8 {
+    let kind = category(u, cp)
+    if kind == 3 && (spec.split == .Qwen || spec.split == .Qwen35) {
+        // Unicode 15.1 added CJK Extension I after the base letter table.
+        // Qwen 3.5 also consumes all marks (Mn, Mc and Me) in letter runs.
+        if (cp >= 0x2ebf0 && cp <= 0x2ee5d) || in_ranges(cp, spec.marks) { return 1 }
+    }
+    kind
+}
+
 priv fn gg_modern_bpe(t: Tokenizer, spec: GgEncoding, s: str, mut out: Vec<u64>) fails { Problem } {
     let chars = Vec.with_capacity<GgChar>(s.len())
     let at: u64 = 0
     for cp in s.chars() {
-        let kind = category(t.unicode, cp)
+        let kind = gg_modern_kind(t.unicode, spec, cp)
         let upper = in_ranges(cp, spec.upper)
         let both = in_ranges(cp, spec.both)
         chars.push(GgChar { cp, start: at, kind, upper: upper || both, lower: both || (kind == 1 && !upper) })

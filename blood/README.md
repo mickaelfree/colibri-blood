@@ -41,6 +41,8 @@ Le lecteur accepte les GGUF v2/v3 little-endian avec un en-tête de 64 Mio maxim
 
 `info` inspecte l’index. L’inférence vérifie aussi la géométrie des tenseurs et le tokenizer. Un nom de famille compatible ne garantit pas la prise en charge de chaque variante ou quantification. Les gabarits de chat sont écrits par famille, sans exécution du Jinja du modèle. Pour contrôler exactement l’entrée, utilise `ids` ou `generate`.
 
+Pour les GGUF Qwen, le moteur conserve les octets UTF-8 d’origine. Un « é » précomposé et un « e » suivi d’un accent aigu peuvent donc donner des tokens différents. La métadonnée `tokenizer.ggml.pre` choisit le découpage. Avec `qwen35`, les marques combinantes font partie des suites de lettres. Le [test sur texte brut](tools/qwen_text.py) compare la tokenisation et la génération des deux serveurs sur des exemples multilingues.
+
 Ce portage traite le texte, une séquence à la fois, avec un contexte maximal de 4 096 tokens et un décodage glouton par défaut. Les autres moteurs du dépôt, dont DeepSeek, GLM et les modèles multimodaux, les têtes MTP, le multi-GPU et la gestion du catalogue de téléchargements de l’application d’origine restent à porter.
 
 ## Convertir OLMoE depuis Hugging Face

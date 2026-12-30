@@ -157,6 +157,57 @@ test "GGUF Qwen splits digits individually and Llama 3 in threes" {
     assert encode(gg_tokenizer(g, 7)?, " a12<|end|>")? == b
 }
 
+test "Qwen GGUF preserves decomposed input before BPE" {
+    let g = gg_empty("", 3)
+    // UTF-8 bytes for e + U+0301, and for the composed U+00E9.
+    g.tokens = ["e", "Ì", "ģ", "Ìģ", "Ã", "©", "Ã©"]
+    g.merges = ["Ì ģ", "Ã ©"]
+    for pre in ["qwen2", "qwen35"] {
+        g.strings.insert("tokenizer.ggml.pre", pre.clone())
+        let t = gg_tokenizer(g, 7)?
+        let separate: Vec<u64> = [0, 3]
+        let composed: Vec<u64> = [6]
+        assert encode(t, "é")? == separate
+        assert encode(t, "é")? == composed
+        assert normalize(t.unicode, "각") == "각"
+    }
+}
+
+test "only Qwen 3.5 groups marks with the preceding letter for GGUF BPE" {
+    let g = gg_empty("", 3)
+    // x + U+0301 (nonspacing) and x + U+093F (spacing).
+    g.tokens = ["x", "Ì", "ģ", "Ìģ", "xÌģ", "à", "¤", "¿", "à¤", "à¤¿", "xà¤¿"]
+    g.merges = ["Ì ģ", "x Ìģ", "à ¤", "à¤ ¿", "x à¤¿"]
+    g.strings.insert("tokenizer.ggml.pre", "qwen2")
+    let old = gg_tokenizer(g, 11)?
+    let first: Vec<u64> = [0, 3]
+    let second: Vec<u64> = [0, 9]
+    assert encode(old, "x́")? == first
+    assert encode(old, "xि")? == second
+    g.strings.insert("tokenizer.ggml.pre", "qwen35")
+    let newer = gg_tokenizer(g, 11)?
+    let merged: Vec<u64> = [4, 10]
+    assert encode(newer, "x́xि")? == merged
+    let .Some(spec) = newer.gg else { fail Problem { message: "expected a GGUF tokenizer" } }
+    assert gg_modern_kind(newer.unicode, spec, 0x898) == 1
+    assert gg_modern_kind(newer.unicode, spec, 0x20dd) == 1
+    assert gg_modern_kind(newer.unicode, spec, 0x2ebf0) == 1
+    assert gg_modern_kind(newer.unicode, spec, 0x2ee5d) == 1
+    assert gg_modern_kind(newer.unicode, spec, 0x2ee5e) == 3
+}
+
+test "Qwen GGUF contraction case folding includes long s but excludes s with cedilla" {
+    let g = gg_empty("", 3)
+    g.strings.insert("tokenizer.ggml.pre", "qwen2")
+    g.tokens = ["'", "Å", "¿", "Ł", "x", "Å¿", "ÅŁ", "Å¿x", "ÅŁx"]
+    g.merges = ["Å ¿", "Å Ł", "Å¿ x", "ÅŁ x"]
+    let t = gg_tokenizer(g, 9)?
+    let contraction: Vec<u64> = [0, 5, 4]
+    let word: Vec<u64> = [0, 8]
+    assert encode(t, "'ſx")? == contraction
+    assert encode(t, "'şx")? == word
+}
+
 test "GGUF SentencePiece uses scores, leftmost ties, literal specials and byte fallback" {
     let g = gg_empty("", 3)
     g.strings.insert("tokenizer.ggml.model", "llama")

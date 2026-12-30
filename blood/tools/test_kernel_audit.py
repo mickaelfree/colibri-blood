@@ -4,10 +4,14 @@ import csv
 import json
 import shutil
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from statistics import median
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import qwen_text
 from kernel_contexts import ARCHIVE, graph_reference, read_contexts
 from kernel_replay import DEVICES, ENGINES, MODELS, REFS, prefix, read_runs
 from kernel_scores import read_audit
@@ -81,6 +85,24 @@ class CorruptionTests(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.csv = Path(folder.name) / "measurements.csv"
         shutil.copyfile(CSV.with_suffix(".tokens.json"), self.csv.with_suffix(".tokens.json"))
+
+    def test_raw_text_checks_both_tokenization_and_generation_in_each_mode(self):
+        args = SimpleNamespace(q3=Path("qwen.gguf"))
+        prompt = qwen_text.PROMPTS[0]
+        # The reference runs first, followed by batch 4 and then batch 1.
+        for index, batch in enumerate((4, 1), 1):
+            for stage in ("input", "generated"):
+                with self.subTest(batch=batch, stage=stage):
+                    inputs, outputs = [[7, 8]] * 3, [[3, 4]] * 3
+                    changed = inputs if stage == "input" else outputs
+                    changed[index] = [changed[index][0], 9]
+                    with (
+                        patch.object(qwen_text, "serve", return_value=nullcontext(1234)),
+                        patch.object(qwen_text, "tokenize", side_effect=inputs),
+                        patch.object(qwen_text, "complete", side_effect=outputs),
+                        self.assertRaisesRegex(ValueError, f"batch-{batch} {stage} ID 2 differs"),
+                    ):
+                        qwen_text.compare(args, "q3", "cuda", self.csv.parent, [prompt])
 
     def test_invalid_times_cache_lengths_and_order(self):
         for name, value in (("predicted_ms", "nan"), ("cache_n", "1"), ("prompt_n", "0"),
